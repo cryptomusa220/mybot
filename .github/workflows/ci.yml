@@ -8,6 +8,16 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      HUB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,5 +27,5 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - name: Undefined names (catches missing imports after refactors)
-        run: python -m pyflakes bot.py pro_quant.py pro_features.py perf_stats.py | grep "undefined name" && exit 1 || true
+        run: python -m pyflakes bot.py pro_quant.py pro_features.py perf_stats.py hub_core.py hub_news.py hub_market.py hub_ui.py | grep "undefined name" && exit 1 || true
       - run: python -m pytest -q
