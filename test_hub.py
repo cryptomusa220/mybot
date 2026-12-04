@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import hub_cards
 import hub_core
 import hub_market
 import hub_news
@@ -518,14 +519,39 @@ def test_flash_drop_once_per_day_and_per_coin_limit():
     async def body(store, bot):
         ch = await HUB.channel()
         btc = await store.fetchrow("SELECT * FROM hub_coins WHERE symbol='BTC/USDT'"); eth = await store.fetchrow("SELECT * FROM hub_coins WHERE symbol='ETH/USDT'")
+        candles = [[0, 52000 - i * 150, 52100 - i * 150, 51800 - i * 150, 51900 - i * 150, 1] for i in range(10)]
         assert not await hub_market.check_flash_drop(ch, store, btc, {"price": 70_000.0, "pct": -4.9})      # above the -5 limit
-        assert await hub_market.check_flash_drop(ch, store, btc, {"price": 70_000.0, "pct": -5.2})
-        assert not await hub_market.check_flash_drop(ch, store, btc, {"price": 69_000.0, "pct": -6.0})      # already sent today
+        assert await hub_market.check_flash_drop(ch, store, btc, {"price": 50_531.0, "pct": -5.2, "candles": candles})
+        assert not await hub_market.check_flash_drop(ch, store, btc, {"price": 49_000.0, "pct": -6.0})      # already sent today
         assert not await hub_market.check_flash_drop(ch, store, eth, {"price": 2000.0, "pct": -6.0})        # ETH needs -7
-        assert await hub_market.check_flash_drop(ch, store, eth, {"price": 2000.0, "pct": -7.5})
-        text = bot.of("send_message")[0][1][1]
-        assert "ফ্ল্যাশ-ক্র্যাশ অ্যালার্ট: BTC" in text and "-5.20%" in text and text.rstrip().endswith("CRYPTO UPDATE</a></b>")
+        photo = bot.of("send_photo")[0][2]
+        assert photo["photo"].startswith(b"\x89PNG") and "ফ্ল্যাশ-ক্র্যাশ অ্যালার্ট: BTC" in photo["caption"] and "-5.20%" in photo["caption"]
+        assert photo["caption"].rstrip().endswith("CRYPTO UPDATE</a></b>")
     with_hub(body)
+
+
+@needs_db
+def test_flash_alert_falls_back_to_text_when_the_card_fails(monkeypatch):
+    def broken(*a, **kw): raise RuntimeError("no font")
+    monkeypatch.setattr(hub_cards, "make_flash_card", broken)
+    async def body(store, bot):
+        ch = await HUB.channel(); eth = await store.fetchrow("SELECT * FROM hub_coins WHERE symbol='ETH/USDT'")
+        assert await hub_market.check_flash_drop(ch, store, eth, {"price": 2000.0, "pct": -7.5})
+        assert not bot.of("send_photo") and "ফ্ল্যাশ-ক্র্যাশ অ্যালার্ট: ETH" in bot.of("send_message")[0][1][1]
+    with_hub(body)
+
+
+def test_card_images_render_for_up_down_logo_and_missing_data():
+    from PIL import Image
+    candles = [[0, 100, 103, 99, 102], [0, 102, 104, 101, 101], [0, 101, 102, 97, 98], [0, 98, 99, 95, 96], [0, 96, 98, 94, 97]]
+    logo = io.BytesIO(); Image.new("RGB", (64, 64), "orange").save(logo, "PNG")
+    for fn, args in ((hub_cards.make_price_card, (80_100.0, 2.4)), (hub_cards.make_price_card, (80_100.0, -3.1)), (hub_cards.make_flash_card, (50_531.0, -5.15))):
+        for symbol, name, lg in (("BTC/USDT", "bitcoin", None), ("ETH/USDT", "ethereum", logo.getvalue()), ("PEPE/USDT", "pepe", None)):
+            img = Image.open(fn(symbol, name, args[0], args[1], candles * 2, logo_bytes=lg) if lg else fn(symbol, name, args[0], args[1], candles * 2))
+            assert img.size == (1600, 510)
+    assert Image.open(hub_cards.make_price_card("SHIB/USDT", "Shib", 0.00001234, 1.0, [])).size == (1600, 510)    # no candles, tiny price
+    assert Image.open(hub_cards.make_flash_card("BTC/USDT", "Bitcoin", 50_000, -6.0, [])).size == (1600, 510)    # no chart data
+    assert hub_cards._price_text(80_100.0) == "$80,100" and hub_cards._price_text(2650.5) == "$2,650.50" and hub_cards._price_text(0.00001234) == "$0.00001234"
 
 
 def make_event(offset_min, name="Core CPI m/m", actual="", ff_id=77):

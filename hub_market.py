@@ -14,6 +14,7 @@ from typing import Any
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
+import hub_cards
 from hub_core import (BD_MONTHS, BD_TZ, HUB, Channel, ChannelLost, GeminiUnavailable, bd_time_str, bn_num, day_label, esc)
 
 log = logging.getLogger("crypto_analyst.hub.market")
@@ -88,7 +89,7 @@ async def spot_price(symbol: str) -> float | None:
 
 
 async def render_card(symbol: str, number: float, snap: dict[str, Any]) -> bytes | None:
-    """The price card is bot.py's make_price_card (neon background, real coin logo, candles)."""
+    """The Channel Hub price card (hub_cards: emerald neon, real coin logo, five candles; red when the coin is down)."""
     if HUB.make_card is None or not snap.get("candles"): return None
     try:
         logo = await HUB.fetch_logo(symbol) if HUB.fetch_logo else None
@@ -100,6 +101,18 @@ async def render_card(symbol: str, number: float, snap: dict[str, Any]) -> bytes
         return None
 
 
+async def render_flash_card(symbol: str, snap: dict[str, Any]) -> bytes | None:
+    """Red FLASH CRASH picture; None when it cannot be drawn (the alert then goes out as plain text)."""
+    try:
+        logo = await HUB.fetch_logo(symbol) if HUB.fetch_logo else None
+        card = await asyncio.to_thread(hub_cards.make_flash_card, symbol, COIN_NAMES.get(coin_base(symbol), coin_base(symbol)), snap["price"],
+                                       snap["pct"], snap.get("candles") or [], logo)
+        return card.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Hub flash card failed for %s: %s", symbol, exc)
+        return None
+
+
 async def check_flash_drop(ch: Channel, store: Any, row: Any, snap: dict[str, Any]) -> bool:
     """−5% (BTC) / −7% (ETH) style alert, once per coin per Dhaka day."""
     limit, pct = row["flash_limit"], snap.get("pct")
@@ -108,10 +121,13 @@ async def check_flash_drop(ch: Channel, store: Any, row: Any, snap: dict[str, An
     name = f"day:flash:{row['symbol']}:{today}"
     if not await store.claim(name): return False
     footer = await HUB.footer()
-    text = (f"📉 <b>ফ্ল্যাশ-ক্র্যাশ অ্যালার্ট: {esc(coin_base(row['symbol']))}</b>\n\n"
-            f"২৪ ঘণ্টায় <b>{pct:.2f}%</b> পড়েছে\nবর্তমান দাম: <b>${snap['price']:,.0f}</b>\n\n"
-            "⚠️ তীব্র বিক্রি চলছে, ভলিউম ও সাপোর্ট লেভেল পর্যবেক্ষণে রাখুন।\n" + footer.html())
-    try: mid = await ch.send_text(text)
+    caption = (f"📉 <b>ফ্ল্যাশ-ক্র্যাশ অ্যালার্ট: {esc(coin_base(row['symbol']))}</b>\n\n"
+               f"২৪ ঘণ্টায় <b>{pct:.2f}%</b> পড়েছে\nবর্তমান দাম: <b>${snap['price']:,.0f}</b>\n\n"
+               "⚠️ তীব্র বিক্রি চলছে, ভলিউম ও সাপোর্ট লেভেল পর্যবেক্ষণে রাখুন।\n" + footer.html())
+    try:
+        card = await render_flash_card(row["symbol"], snap)
+        mid = await ch.send_photo(card, caption, filename=f"{coin_base(row['symbol'])}_flash.png") if card else None
+        if not mid: mid = await ch.send_text(caption)
     except ChannelLost: await store.release(name); raise
     if not mid: await store.release(name); return False
     HUB.note_post("flash"); log.info("Hub flash-crash alert: %s %.2f%%", row["symbol"], pct)

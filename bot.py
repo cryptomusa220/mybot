@@ -118,6 +118,7 @@ from perf_stats import LatencyStats, fmt as fmt_latency, loop_lag_probe
 from pro_features import TTLCache, data_quality, event_fingerprint, explainable_score, retest_state  # noqa: E402
 from pro_quant import (_f, add_indicators, imbalances, liquidity, patterns, position_size, snapshot, structure,  # noqa: E402
                        swings, volume_profile)
+import hub_cards  # noqa: E402
 import hub_ui  # noqa: E402  Channel Hub: the /channel menu and its automatic channel posts (hub_*.py)
 from hub_core import HUB  # noqa: E402
 
@@ -6356,7 +6357,7 @@ def main() -> None:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY environment variables.")
     BOT = AnalystBot()
     HUB.configure(get_db=lambda: BOT.db if BOT else None, admin_ids=ADMIN_IDS, exchange_pool=lambda: BOT.pool if BOT else None,
-                  make_card=make_price_card, fetch_logo=fetch_coin_logo, env_gemini_key=GEMINI_KEY,
+                  make_card=hub_cards.make_price_card, fetch_logo=fetch_coin_logo, env_gemini_key=GEMINI_KEY,
                   primary_model=os.getenv("HUB_GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
                   fallback_model=os.getenv("HUB_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip())
     if SENTRY_DSN:
