@@ -1,7 +1,8 @@
 """Channel Hub admin menu (/channel): connect the channel, manage the Gemini keys, tweak settings, watch the channel.
 
-Flow for a new channel: /channel -> "চ্যানেল সেট" -> send @username (or forward any post of a private channel) ->
-the bot asks to be added as a channel admin -> it notices by itself (or on the "যাচাই করুন" button) and confirms.
+Flow for a new channel: /channel -> Connect channel -> send the @username (or forward any post of a private channel) ->
+the bot asks to be made a channel admin -> it notices by itself (or on Verify) and confirms.
+All menu text is English; the channel posts themselves stay Bengali.
 """
 from __future__ import annotations
 
@@ -19,30 +20,36 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, ChatMembe
 
 import hub_market
 import hub_news
-from hub_core import HUB, bn_num, esc, mask_key, parse_hhmm
+from hub_core import HUB, esc, mask_key, parse_hhmm
 
 log = logging.getLogger("crypto_analyst.hub.ui")
 PENDING_TTL = 600
-FEATURES = "নিউজ, প্রাইস অ্যালার্ট, ফ্ল্যাশ ক্র্যাশ, ইকোনমিক ইভেন্ট, সকালের ডাইজেস্ট, US মার্কেট হিটম্যাপ"
-FEATURE_LABELS = {"news": "নিউজ", "price": "প্রাইস", "flash": "ফ্ল্যাশ", "event": "ইভেন্ট", "digest": "ডাইজেস্ট", "market": "হিটম্যাপ"}
+FEATURES = "News, Price milestones, Flash crash, Economic events, Morning digest, US market heatmap"
+FEATURE_LABELS = {"news": "News", "price": "Price milestones", "flash": "Flash crash", "event": "Economic events", "digest": "Morning digest",
+                  "market": "US market heatmap"}
 _ASCII = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
 def btn(text: str, data: str) -> InlineKeyboardButton: return InlineKeyboardButton(text, callback_data=data)
 def kb(*rows: list[InlineKeyboardButton]) -> InlineKeyboardMarkup: return InlineKeyboardMarkup(list(rows))
-BACK_HOME = [btn("← Channel Hub", "hub|home")]
+BACK_HOME = [btn("Back to Channel Hub", "hub|home")]
 
 
 def ascii_digits(text: str) -> str: return (text or "").translate(_ASCII)
 
 
 def ago(ts: float | None) -> str:
-    if not ts: return "—"
+    if not ts: return "Never"
     s = max(0, int(time.time() - ts))
-    if s < 60: return "এইমাত্র"
-    if s < 3600: return f"{bn_num(s // 60)} মিনিট আগে"
-    if s < 86400: return f"{bn_num(s // 3600)} ঘণ্টা আগে"
-    return f"{bn_num(s // 86400)} দিন আগে"
+    if s < 60: return "Just now"
+    if s < 3600: return f"{s // 60} min ago"
+    if s < 86400: return f"{s // 3600} h ago"
+    return f"{s // 86400} d ago"
+
+
+def table(rows: list[tuple[str, str]], width: int = 13) -> str:
+    """Aligned label/value rows in a monospace block."""
+    return "<pre>" + "\n".join(f"{esc(k):<{width}}{esc(v)}" for k, v in rows) + "</pre>"
 
 
 # ---------------------------------------------------------------- pure input parsers (unit-tested)
@@ -89,7 +96,7 @@ def parse_url(text: str) -> str | None:
 
 
 def looks_like_key(text: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9_\-]{20,120}", (text or "").strip()))
+    return bool(re.fullmatch(r"[A-Za-z0-9_\-.]{20,120}", (text or "").strip()))
 
 
 # ---------------------------------------------------------------- permissions
@@ -106,15 +113,16 @@ class Perms:
 
     def warnings(self) -> list[str]:
         out = []
-        if self.ok and not self.can_edit: out.append("⚠️ Edit Messages নেই: ইভেন্টের মেসেজ এডিট ও পিন হবে না")
-        if self.ok and not self.can_delete: out.append("⚠️ Delete Messages নেই: পুরনো NEUTRAL নিউজ মুছবে না")
+        if self.ok and not self.can_edit: out.append("Edit Messages is off: event alerts cannot be edited or pinned.")
+        if self.ok and not self.can_delete: out.append("Delete Messages is off: old neutral news posts will not be cleaned up.")
         return out
 
     def line(self) -> str:
-        if self.error: return f"❌ যাচাই করা যায়নি ({esc(self.error[:80])})"
-        if not self.is_admin: return "❌ বট এখনো অ্যাডমিন নয়"
-        mark = lambda v: "✅" if v else "❌"  # noqa: E731
-        return f"{mark(self.can_post)} পোস্ট  {mark(self.can_edit)} এডিট/পিন  {mark(self.can_delete)} ডিলিট"
+        if self.error: return "Could not be checked"
+        if not self.is_admin: return "Bot is not a channel admin"
+        have = [n for n, v in (("Post", self.can_post), ("Edit", self.can_edit), ("Delete", self.can_delete)) if v]
+        missing = [n for n, v in (("Post", self.can_post), ("Edit", self.can_edit), ("Delete", self.can_delete)) if not v]
+        return ", ".join(have) + (f"  (missing: {', '.join(missing)})" if missing else "")
 
 
 async def check_permissions(bot: Any, chat_id: int) -> Perms:
@@ -167,108 +175,127 @@ async def activate(store: Any) -> None:
 
 
 def success_text(state: dict[str, str | None], perms: Perms) -> str:
-    lines = [f"✅ হয়ে গেছে! {channel_label(state)} চ্যানেল সংযুক্ত হয়েছে।", "",
-             f"এখন থেকে পোস্ট আসা শুরু হবে: {FEATURES}।", "", "পারমিশন: " + perms.line()]
-    return "\n".join(lines + perms.warnings())
+    lines = ["<b>Channel connected</b>", f"{channel_label(state)} is active. Publishing has started.", "",
+             f"Enabled: {FEATURES}.", "", f"Permissions: {esc(perms.line())}"]
+    return "\n".join(lines + [esc(w) for w in perms.warnings()])
 
 
 async def verify_and_activate(bot: Any, store: Any) -> tuple[bool, str]:
     """Check the saved channel; activate on success. Returns (active, message to show)."""
     state = await channel_state(store)
-    if not state["channel_id"]: return False, "আগে চ্যানেল সেট করুন।"
+    if not state["channel_id"]: return False, "Connect a channel first."
     perms = await check_permissions(bot, int(state["channel_id"]))
     if perms.ok:
         await activate(store)
         return True, success_text(state, perms)
-    return False, (f"⏳ {channel_label(state)}\nপারমিশন: {perms.line()}\n\n" + await add_admin_instructions(bot, perms))
+    return False, (f"<b>Waiting for admin rights</b>\n{channel_label(state)}\nPermissions: {esc(perms.line())}\n\n" + await add_admin_instructions(bot, perms))
 
 
 async def add_admin_instructions(bot: Any, perms: Perms | None = None) -> str:
     me = await bot.get_me()
-    need = "" if perms is None or not perms.is_admin else "বট অ্যাডমিন আছে, কিন্তু <b>Post Messages</b> পারমিশন নেই। সেটা চালু করুন।\n\n"
-    return (need + "বটকে চ্যানেলের অ্যাডমিন বানান:\n"
-            "১. চ্যানেল খুলুন → চ্যানেলের নামে চাপুন → Administrators → Add Administrator\n"
-            f"২. <code>@{esc(me.username)}</code> খুঁজে যোগ করুন\n"
-            "৩. পারমিশনে চালু রাখুন: <b>Post Messages</b> (আবশ্যক), <b>Edit Messages</b> (ইভেন্ট এডিট ও পিন), <b>Delete Messages</b> (পুরনো নিউজ মুছতে)\n"
-            "৪. সেভ করলে বট নিজেই জানিয়ে দেবে। না জানালে নিচের বাটনে চাপুন।")
+    need = "" if perms is None or not perms.is_admin else "The bot is an admin, but Post Messages is off. Turn it on.\n\n"
+    return (need + "<b>How to grant access</b>\n"
+            "1. Open the channel, tap its name, then Administrators, then Add Administrator.\n"
+            f"2. Search for <code>@{esc(me.username)}</code> and add it.\n"
+            "3. Enable <b>Post Messages</b> (required), <b>Edit Messages</b> (event edits and pins) and <b>Delete Messages</b> (cleanup).\n"
+            "4. Save. The bot detects the change by itself; if it does not, tap Verify below.")
 
 
 # ---------------------------------------------------------------- screens
-async def home_screen(store: Any) -> tuple[str, InlineKeyboardMarkup]:
+CHANNEL_STATUS = {"active": "Active", "waiting": "Awaiting admin rights", "lost": "Disconnected (publishing paused)"}
+
+
+async def home_screen(store: Any, bot: Any = None) -> tuple[str, InlineKeyboardMarkup]:
     state = await channel_state(store)
-    status = state["channel_status"] or ""
-    if not state["channel_id"]: chan = "⚪ সেট করা হয়নি"
-    else:
-        icon = {"active": "🟢 চালু", "waiting": "🟡 বটকে অ্যাডমিন বানানোর অপেক্ষায়", "lost": "🔴 সংযোগ নেই (পোস্ট বন্ধ)"}.get(status, "⚪")
-        chan = f"{channel_label(state)} {icon}"
+    connected = bool(state["channel_id"])
+    status = CHANNEL_STATUS.get(state["channel_status"] or "", "Not verified") if connected else "Not configured"
+    perms_text = "Not applicable"
+    if connected and bot is not None:
+        perms_text = (await check_permissions(bot, int(state["channel_id"]))).line()
+    stored_main, stored_backup = await store.get("gemini_key"), await store.get("gemini_backup_key")
+    main_key = stored_main or HUB.env_gemini_key
+    primary = f"{mask_key(main_key)}  ({'saved' if stored_main else 'server default'})" if main_key else "Not set"
     gem = HUB.gemini
-    keys = await gem.keys() if gem else []
-    key_line = ", ".join(f"{label} {mask_key(k)}" for label, k in keys) or "❌ কোনো key নেই"
-    last = " • ".join(f"{FEATURE_LABELS[f]} {ago(HUB.last_post.get(f))}" for f in FEATURE_LABELS)
-    text = (f"📡 <b>Channel Hub</b>\n\nচ্যানেল: {chan}\n🔑 Gemini: {esc(key_line)}\n"
-            f"✅ ৬টি ফিচার সবসময় চালু: {FEATURES}\n\n🕒 শেষ পোস্ট: {last}")
+    gem_status = "Configured" if (main_key or stored_backup) else "Not configured"
+    if gem and gem.last_error and (not gem.last_ok_at or gem.last_error[1] > gem.last_ok_at): gem_status = f"Error ({gem.last_error[0]})"
+    rows = [("Channel", (state["channel_title"] or state["channel_username"] or "-") if connected else "-"),
+            ("Handle", (state["channel_username"] or "-") if connected else "-"),
+            ("Status", status), ("Permissions", perms_text),
+            ("Gemini API", gem_status), ("Primary key", primary), ("Backup key", mask_key(stored_backup) if stored_backup else "Not set")]
+    activity = [(label, ago(HUB.last_post.get(key))) for key, label in FEATURE_LABELS.items()]
+    text = ("<b>Channel Hub</b>\nAutomated publishing for your channel.\n\n" + table(rows, 13)
+            + "\n<b>Publishing</b>  all features enabled\n" + esc(FEATURES) + "\n\n<b>Last activity</b>\n" + table(activity, 19))
     if HUB.last_error:
-        text += "\n⚠️ সমস্যা: " + "; ".join(f"{FEATURE_LABELS.get(f, f)}: {esc(m)}" for f, (m, _t) in HUB.last_error.items())
-    rows = [[btn("📡 চ্যানেল সেট/বদল", "hub|chan"), btn("🔑 Gemini key", "hub|gem")], [btn("⚙️ সেটিংস", "hub|set")]]
-    rows[-1].append(btn("🔄 যাচাই/রিফ্রেশ", "hub|verify"))
-    return text, InlineKeyboardMarkup(rows)
+        text += "\n<b>Needs attention</b>\n" + "\n".join(f"{esc(FEATURE_LABELS.get(f, f))}: {esc(m)}" for f, (m, _t) in HUB.last_error.items())
+    rows_kb = [[btn("Change channel" if connected else "Connect channel", "hub|chan"), btn("Gemini API", "hub|gem")],
+               [btn("Settings", "hub|set"), btn("Verify and refresh", "hub|verify")]]
+    return text, InlineKeyboardMarkup(rows_kb)
 
 
 async def gemini_screen(store: Any) -> tuple[str, InlineKeyboardMarkup]:
     gem = HUB.gemini
     stored_main, stored_backup = await store.get("gemini_key"), await store.get("gemini_backup_key")
-    main = mask_key(stored_main) if stored_main else ("mybot-এর GEMINI_API_KEY (ডিফল্ট)" if HUB.env_gemini_key else "❌ সেট নেই")
-    lines = ["🔑 <b>Gemini API key</b>", "", f"প্রধান: <code>{esc(main)}</code>", f"ব্যাকআপ: <code>{esc(mask_key(stored_backup)) if stored_backup else 'নেই'}</code>", ""]
-    if gem and gem.last_ok_at: lines.append(f"শেষ সফল কল: {ago(gem.last_ok_at)} ({'ব্যাকআপ' if gem.last_ok_label == 'backup' else 'প্রধান'} key)")
-    if gem and gem.last_error: lines.append(f"শেষ সমস্যা: {esc(gem.last_error[0])} ({ago(gem.last_error[1])})")
-    lines += ["", "key কাজ না করলে এখান থেকে নতুন key দিন। প্রধান key ফেল করলে ব্যাকআপ নিজে থেকেই চলবে। আপনার পাঠানো key-এর মেসেজ আমি সাথে সাথে মুছে দেব।"]
-    rows = [[btn("✏️ প্রধান key বদলান", "hub|gemset|main")], [btn("➕ ব্যাকআপ key দিন/বদলান", "hub|gemset|backup")]]
-    if stored_backup: rows.append([btn("🗑 ব্যাকআপ মুছুন", "hub|gemdel")])
-    rows += [[btn("🧪 key টেস্ট", "hub|gemtest")], BACK_HOME]
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
+    if stored_main: primary = f"{mask_key(stored_main)}  (saved in bot)"
+    elif HUB.env_gemini_key: primary = f"{mask_key(HUB.env_gemini_key)}  (server default)"
+    else: primary = "Not set"
+    configured = bool(stored_main or HUB.env_gemini_key or stored_backup)
+    rows = [("Status", "Configured" if configured else "Not configured"), ("Primary key", primary),
+            ("Backup key", f"{mask_key(stored_backup)}  (saved in bot)" if stored_backup else "Not set")]
+    if gem and gem.last_ok_at: rows.append(("Last success", f"{ago(gem.last_ok_at)} ({'backup' if gem.last_ok_label == 'backup' else 'primary'} key)"))
+    else: rows.append(("Last success", "No calls yet"))
+    if gem and gem.last_error: rows.append(("Last error", f"{gem.last_error[0]} ({ago(gem.last_error[1])})"))
+    text = ("<b>Gemini API</b>\nPowers news headlines and event analysis.\n\n" + table(rows, 14) +
+            "\nThe primary key is used first; if it fails, the backup key takes over automatically and the admins are notified. "
+            "Keys are validated before saving, and your message containing the key is deleted immediately."
+            + ("\n\nThe server default key comes from the bot's GEMINI_API_KEY setting. Saving a key here overrides it." if not stored_main and HUB.env_gemini_key else ""))
+    buttons = [[btn("Change primary key", "hub|gemset|main")], [btn("Set backup key" if not stored_backup else "Change backup key", "hub|gemset|backup")]]
+    if stored_backup: buttons.append([btn("Remove backup key", "hub|gemdel")])
+    buttons += [[btn("Test keys", "hub|gemtest")], BACK_HOME]
+    return text, InlineKeyboardMarkup(buttons)
 
 
 async def settings_screen(store: Any) -> tuple[str, InlineKeyboardMarkup]:
     g = store.get
     quiet_on = await g("quiet_enabled") == "1"
-    text = ("⚙️ <b>সেটিংস</b>\n\n"
-            f"🕘 সকালের ডাইজেস্ট: {bn_num(await g('digest_hour'))}:০০ (ঢাকা) থেকে ১১:৫৯\n"
-            f"🌙 কোয়াইট আওয়ার (শুধু নিউজ বন্ধ): {'চালু ' + bn_num(await g('quiet_start')) + ' - ' + bn_num(await g('quiet_end')) if quiet_on else 'বন্ধ'}\n"
-            f"🖼 কার্ডের বড় সংখ্যা: {'লাইভ দাম' if await g('card_number') == 'live' else 'ক্রস করা মাইলস্টোন'}\n"
-            f"🇺🇸 US মার্কেট হিটম্যাপ: {'শুধু সোমবার' if await g('us_market_days') == 'monday' else 'সোম থেকে শুক্র'}\n"
-            f"🔗 Follow লিংক: {esc(await g('follow_label'))}")
-    return text, kb([btn("🪙 কয়েন ও অ্যালার্ট ধাপ", "hub|coins")], [btn("🕘 ডাইজেস্টের সময়", "hub|ask|digest_hour"), btn("🌙 কোয়াইট আওয়ার", "hub|quiet")],
-                    [btn("🖼 কার্ডের সংখ্যা বদলান", "hub|cardnum"), btn("🇺🇸 হিটম্যাপের দিন", "hub|usdays")], [btn("🔗 লিংক ও ট্যাগ", "hub|links")], BACK_HOME)
+    rows = [("Morning digest", f"from {int(await g('digest_hour')):02d}:00 (Dhaka)"),
+            ("Quiet hours", f"{await g('quiet_start')} to {await g('quiet_end')} (Dhaka), news only" if quiet_on else "Off"),
+            ("Card number", "Live price" if await g("card_number") == "live" else "Crossed milestone"),
+            ("Heatmap days", "Mondays only" if await g("us_market_days") == "monday" else "Monday to Friday"),
+            ("Follow link", await g("follow_label"))]
+    text = "<b>Settings</b>\n\n" + table(rows, 16)
+    return text, kb([btn("Coins and alert steps", "hub|coins")], [btn("Digest time", "hub|ask|digest_hour"), btn("Quiet hours", "hub|quiet")],
+                    [btn("Card number mode", "hub|cardnum"), btn("Heatmap days", "hub|usdays")], [btn("Links and tags", "hub|links")], BACK_HOME)
 
 
 async def coins_screen(store: Any) -> tuple[str, InlineKeyboardMarkup]:
     rows_db = await store.fetch("SELECT symbol, step, flash_limit FROM hub_coins ORDER BY symbol")
-    lines = ["🪙 <b>কয়েন ও অ্যালার্ট ধাপ</b>", "প্রতিটি ধাপ পার হলেই প্রাইস কার্ড যায়।", ""]
+    head = "<b>Coins and alert steps</b>\nA price card is posted each time a coin crosses a step level.\n\n"
     rows: list[list[InlineKeyboardButton]] = []
+    data = []
     for r in rows_db:
-        flash = f"{r['flash_limit']:g}%" if r["flash_limit"] is not None else "বন্ধ"
-        lines.append(f"• {esc(r['symbol'])}: ধাপ ${r['step']:g}, ফ্ল্যাশ ক্র্যাশ {flash}")
+        flash = f"{r['flash_limit']:g}%" if r["flash_limit"] is not None else "off"
         base = r["symbol"].split("/")[0]
-        rows.append([btn(f"{base} ধাপ", f"hub|ask|cstep|{r['symbol']}"), btn(f"{base} ফ্ল্যাশ", f"hub|ask|cflash|{r['symbol']}"), btn("🗑", f"hub|cdel|{r['symbol']}")])
-    if not rows_db: lines.append("কোনো কয়েন নেই, প্রাইস অ্যালার্ট বন্ধ।")
-    rows += [[btn("➕ কয়েন যোগ", "hub|ask|coin_add")], [btn("← সেটিংস", "hub|set")]]
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
+        data.append((base, f"step ${r['step']:g}  |  flash {flash}"))
+        rows.append([btn(f"{base} step", f"hub|ask|cstep|{r['symbol']}"), btn(f"{base} flash", f"hub|ask|cflash|{r['symbol']}"), btn("Remove", f"hub|cdel|{r['symbol']}")])
+    text = head + (table(data, 8) if data else "No coins configured. Price alerts are off.")
+    rows += [[btn("Add coin", "hub|ask|coin_add")], [btn("Back to Settings", "hub|set")]]
+    return text, InlineKeyboardMarkup(rows)
 
 
 PROMPTS = {
-    "channel": "চ্যানেলের <b>@ইউজারনেম</b> পাঠান (যেমন <code>@mychannel</code>)।\nপ্রাইভেট চ্যানেল হলে চ্যানেলের যেকোনো একটা পোস্ট এখানে ফরওয়ার্ড করুন।",
-    "gem_main": "নতুন <b>প্রধান Gemini API key</b> পাঠান। আমি টেস্ট করে সেভ করব এবং আপনার মেসেজ মুছে দেব।",
-    "gem_backup": "<b>ব্যাকআপ Gemini API key</b> পাঠান। প্রধান key ফেল করলে এটা নিজে থেকেই চলবে।",
-    "digest_hour": "সকালের ডাইজেস্ট কোন ঘণ্টা থেকে যাবে? ০ থেকে ১১ এর মধ্যে একটা সংখ্যা পাঠান (ঢাকা সময়, যেমন <code>9</code>)।",
-    "quiet": "কোয়াইট আওয়ার পাঠান ঢাকা সময়ে, যেমন <code>23:00-06:00</code>। এই সময়ে শুধু নিউজ বন্ধ থাকবে।",
-    "coin_add": "কয়েন ও ধাপ পাঠান। যেমন <code>SOL 5</code> (প্রতি $5 ধাপে অ্যালার্ট) বা <code>SOL 5 -8</code> (সাথে ২৪ ঘণ্টায় -8% পড়লে ফ্ল্যাশ ক্র্যাশ)।",
-    "cstep": "নতুন ধাপ (ডলারে) পাঠান, যেমন <code>500</code>।",
-    "cflash": "ফ্ল্যাশ ক্র্যাশের সীমা পাঠান, যেমন <code>-7</code> (২৪ ঘণ্টায় ৭% পড়লে)। বন্ধ করতে <code>off</code>।",
-    "follow_url": "\"Follow\" লেখায় যে লিংকে যাবে সেটা পাঠান (যেমন <code>https://t.me/yourchannel</code>)।",
-    "follow_label": "\"Follow:\" এর পরে যে লেখা থাকবে সেটা পাঠান (এখন: CRYPTO UPDATE)।",
-    "alert_link": "প্রাইস অ্যালার্টের <code>@btc_price</code> লেখায় যে লিংকে যাবে সেটা পাঠান।",
+    "channel": "<b>Connect channel</b>\nSend the channel <b>@username</b>, for example <code>@mychannel</code>.\nFor a private channel, forward any post from it to this chat.",
+    "gem_main": "<b>Primary Gemini key</b>\nSend the new API key. It is tested before saving, and your message is deleted right away.",
+    "gem_backup": "<b>Backup Gemini key</b>\nSend the API key. It takes over automatically if the primary key fails.",
+    "digest_hour": "<b>Digest time</b>\nSend the hour (0 to 11, Dhaka time) when the morning digest should go out, for example <code>9</code>.",
+    "quiet": "<b>Quiet hours</b>\nSend the window in Dhaka time, for example <code>23:00-06:00</code>. Only news pauses during this window.",
+    "coin_add": "<b>Add coin</b>\nSend the coin and step, for example <code>SOL 5</code> (alert every $5), or <code>SOL 5 -8</code> to also set a flash-crash limit of -8% in 24 h.",
+    "cstep": "<b>Alert step</b>\nSend the new step in dollars, for example <code>500</code>.",
+    "cflash": "<b>Flash-crash limit</b>\nSend the 24 h drop that triggers an alert, for example <code>-7</code>. Send <code>off</code> to disable.",
+    "follow_url": "<b>Follow link</b>\nSend the URL the \"Follow\" line should open, for example <code>https://t.me/yourchannel</code>.",
+    "follow_label": "<b>Follow text</b>\nSend the text shown after \"Follow:\" (currently CRYPTO UPDATE).",
+    "alert_link": "<b>Price alert link</b>\nSend the URL the <code>@btc_price</code> tag in price alerts should open.",
 }
-CANCEL_KB = kb([btn("❌ বাতিল", "hub|cancel")])
+CANCEL_KB = kb([btn("Cancel", "hub|cancel")])
 
 
 async def send_or_edit(update: Update, text: str, markup: InlineKeyboardMarkup | None) -> None:
@@ -305,27 +332,27 @@ async def clear_pending(update: Update, store: Any) -> None: await store.put(f"p
 async def need_db(update: Update) -> Any:
     store = await HUB.ensure_store()
     if store is None:
-        await send_or_edit(update, "Channel Hub চালাতে <code>DATABASE_URL</code> লাগবে (PostgreSQL)।", None)
+        await send_or_edit(update, "Channel Hub needs a PostgreSQL database. Set <code>DATABASE_URL</code> and restart the bot.", None)
     return store
 
 
 async def cmd_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update): await update.effective_message.reply_text("এই মেনু শুধু Admin ব্যবহার করতে পারবেন।"); return
+    if not is_admin(update): await update.effective_message.reply_text("This menu is available to admins only."); return
     store = await need_db(update)
     if store is not None:
         await clear_pending(update, store)
-        text, markup = await home_screen(store); await send_or_edit(update, text, markup)
+        text, markup = await home_screen(store, context.bot); await send_or_edit(update, text, markup)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
-    if not is_admin(update): await q.answer("Admin only", show_alert=True); raise ApplicationHandlerStop
+    if not is_admin(update): await q.answer("Admins only", show_alert=True); raise ApplicationHandlerStop
     await q.answer()
     try: await route(update, context, (q.data or "").split("|")[1:])
     except ApplicationHandlerStop: raise
     except Exception as exc:  # noqa: BLE001 - a menu glitch must not crash the dispatcher
         log.exception("Hub menu error: %s", exc)
-        await q.message.reply_text(f"⚠️ সমস্যা হয়েছে: {exc}"[:300])
+        await q.message.reply_text(f"Something went wrong: {exc}"[:300])
     raise ApplicationHandlerStop
 
 
@@ -335,17 +362,18 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
     act = a[0] if a else "home"
     bot = context.bot
     if act != "ask" and act not in {"gemset", "chan"}: await clear_pending(update, store)
-    if act == "home":
-        text, markup = await home_screen(store); await send_or_edit(update, text, markup)
-    elif act == "cancel":
-        await clear_pending(update, store); text, markup = await home_screen(store); await send_or_edit(update, text, markup)
+    if act in {"home", "cancel"}:
+        text, markup = await home_screen(store, bot); await send_or_edit(update, text, markup)
     elif act == "chan":
         await set_pending(update, store, "channel"); await send_or_edit(update, PROMPTS["channel"], CANCEL_KB)
     elif act == "verify":
         state = await channel_state(store)
-        if not state["channel_id"]: text, markup = await home_screen(store); await send_or_edit(update, text, markup); return
+        if not state["channel_id"]: text, markup = await home_screen(store, bot); await send_or_edit(update, text, markup); return
         active, message = await verify_and_activate(bot, store)
-        await send_or_edit(update, message, kb(BACK_HOME) if active else kb([btn("🔄 যাচাই করুন", "hub|verify")], [btn("📡 অন্য চ্যানেল", "hub|chan")], BACK_HOME))
+        if active:
+            text, markup = await home_screen(store, bot); await send_or_edit(update, text, markup)
+        else:
+            await send_or_edit(update, message, kb([btn("Verify again", "hub|verify")], [btn("Use a different channel", "hub|chan")], BACK_HOME))
     elif act == "gem":
         text, markup = await gemini_screen(store); await send_or_edit(update, text, markup)
     elif act == "gemset":
@@ -354,12 +382,14 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
     elif act == "gemdel":
         await store.put("gemini_backup_key", None); HUB.gemini.forget(); text, markup = await gemini_screen(store); await send_or_edit(update, text, markup)
     elif act == "gemtest":
-        await send_or_edit(update, "🧪 key টেস্ট করছি…", None)
+        await send_or_edit(update, "Testing keys...", None)
         lines = []
         for label, key in await HUB.gemini.keys():
             ok, kind = await HUB.gemini.check_key(key)
-            lines.append(f"{'প্রধান' if label == 'main' else 'ব্যাকআপ'} {mask_key(key)}: " + ("✅ কাজ করছে" if ok and kind == "ok" else "⚠️ ঠিক আছে কিন্তু কোটা শেষ" if ok else f"❌ {kind}"))
-        await send_or_edit(update, "🧪 <b>key টেস্ট</b>\n\n" + (esc("\n".join(lines)) or "কোনো key নেই।"), kb([btn("🔑 Gemini key", "hub|gem")], BACK_HOME))
+            result = "Working" if ok and kind == "ok" else "Valid, quota exhausted" if ok else f"Failed ({kind})"
+            lines.append((f"{'Primary' if label == 'main' else 'Backup'} {mask_key(key)}", result))
+        body = table(lines, 22) if lines else "No keys configured."
+        await send_or_edit(update, "<b>Key test</b>\n\n" + body, kb([btn("Back to Gemini API", "hub|gem")], BACK_HOME))
     elif act == "set":
         text, markup = await settings_screen(store); await send_or_edit(update, text, markup)
     elif act == "coins":
@@ -371,8 +401,10 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
         await set_pending(update, store, kind, arg); await send_or_edit(update, PROMPTS[kind], CANCEL_KB)
     elif act == "quiet":
         on = await store.get("quiet_enabled") == "1"
-        text = f"🌙 <b>কোয়াইট আওয়ার</b>\nএখন: {'চালু ' + esc(await store.get('quiet_start')) + ' - ' + esc(await store.get('quiet_end')) + ' (ঢাকা)' if on else 'বন্ধ'}\nএই সময়ে শুধু নিউজ পোস্ট বন্ধ থাকবে। প্রাইস, ইভেন্ট, ডাইজেস্ট ও হিটম্যাপ চলবে।"
-        await send_or_edit(update, text, kb([btn("🔴 বন্ধ করুন" if on else "🟢 চালু করুন", "hub|quiettoggle")], [btn("🕒 সময় বদলান", "hub|ask|quiet")], [btn("← সেটিংস", "hub|set")]))
+        state = f"On, {await store.get('quiet_start')} to {await store.get('quiet_end')} (Dhaka time)" if on else "Off"
+        text = ("<b>Quiet hours</b>\n\n" + table([("Status", state)], 8) +
+                "\nNews posts pause during this window. Price alerts, events, digest and heatmap keep running.")
+        await send_or_edit(update, text, kb([btn("Turn off" if on else "Turn on", "hub|quiettoggle")], [btn("Change window", "hub|ask|quiet")], [btn("Back to Settings", "hub|set")]))
     elif act == "quiettoggle":
         await store.put("quiet_enabled", "0" if await store.get("quiet_enabled") == "1" else "1"); await route(update, context, ["quiet"])
     elif act == "cardnum":
@@ -380,8 +412,9 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
     elif act == "usdays":
         await store.put("us_market_days", "weekdays" if await store.get("us_market_days") == "monday" else "monday"); text, markup = await settings_screen(store); await send_or_edit(update, text, markup)
     elif act == "links":
-        text = (f"🔗 <b>লিংক ও ট্যাগ</b>\n\nFollow লিংক: {esc(await store.get('follow_url'))}\nFollow লেখা: {esc(await store.get('follow_label'))}\nপ্রাইস অ্যালার্ট লিংক: {esc(await store.get('alert_link_url'))}")
-        await send_or_edit(update, text, kb([btn("Follow লিংক", "hub|ask|follow_url"), btn("Follow লেখা", "hub|ask|follow_label")], [btn("অ্যালার্ট লিংক", "hub|ask|alert_link")], [btn("← সেটিংস", "hub|set")]))
+        text = ("<b>Links and tags</b>\n\n" + table([("Follow link", await store.get("follow_url")), ("Follow text", await store.get("follow_label")),
+                                                    ("Alert link", await store.get("alert_link_url"))], 13))
+        await send_or_edit(update, text, kb([btn("Follow link", "hub|ask|follow_url"), btn("Follow text", "hub|ask|follow_label")], [btn("Alert link", "hub|ask|alert_link")], [btn("Back to Settings", "hub|set")]))
 
 
 # ---------------------------------------------------------------- typed answers
@@ -400,7 +433,7 @@ async def on_pending_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         else: done = await answer_setting(update, context, store, kind, arg, text)
     except ApplicationHandlerStop: raise
     except Exception as exc:  # noqa: BLE001
-        log.exception("Hub input error: %s", exc); await msg.reply_text(f"⚠️ সমস্যা হয়েছে: {exc}"[:300]); done = False
+        log.exception("Hub input error: %s", exc); await msg.reply_text(f"Something went wrong: {exc}"[:300]); done = False
     if done: await clear_pending(update, store)
     raise ApplicationHandlerStop
 
@@ -410,16 +443,16 @@ async def answer_channel(update: Update, context: ContextTypes.DEFAULT_TYPE, sto
     origin = getattr(msg, "forward_origin", None)
     target: Any = getattr(getattr(origin, "chat", None), "id", None) if origin is not None else parse_channel_ref(msg.text or "")
     if target is None:
-        await msg.reply_text("ইউজারনেম বুঝতে পারিনি। <code>@mychannel</code> লিখুন, অথবা প্রাইভেট চ্যানেলের একটা পোস্ট ফরওয়ার্ড করুন।", parse_mode=ParseMode.HTML, reply_markup=CANCEL_KB); return False
+        await msg.reply_text("That does not look like a channel. Send an <code>@username</code>, or forward a post from a private channel.", parse_mode=ParseMode.HTML, reply_markup=CANCEL_KB); return False
     try: chat = await context.bot.get_chat(target)
     except TelegramError as exc:
-        await msg.reply_text(f"চ্যানেলটা খুঁজে পাইনি ({esc(str(exc)[:80])})। ইউজারনেম ঠিক আছে কিনা দেখুন। প্রাইভেট চ্যানেল হলে একটা পোস্ট ফরওয়ার্ড করুন।", parse_mode=ParseMode.HTML, reply_markup=CANCEL_KB); return False
+        await msg.reply_text(f"Channel not found ({esc(str(exc)[:80])}). Check the username, or forward a post if the channel is private.", parse_mode=ParseMode.HTML, reply_markup=CANCEL_KB); return False
     if chat.type != "channel":
-        await msg.reply_text("এটা চ্যানেল নয় (গ্রুপ বা ইউজার)। চ্যানেলের ইউজারনেম দিন।", reply_markup=CANCEL_KB); return False
+        await msg.reply_text("That is not a channel (it is a group or a user). Send a channel username.", reply_markup=CANCEL_KB); return False
     await set_channel(store, chat)
     active, message = await verify_and_activate(context.bot, store)
-    await msg.reply_text(("📡 চ্যানেল পেয়েছি। " if not active else "") + message, parse_mode=ParseMode.HTML,
-                         reply_markup=kb(BACK_HOME) if active else kb([btn("🔄 যাচাই করুন", "hub|verify")], BACK_HOME))
+    await msg.reply_text(message, parse_mode=ParseMode.HTML,
+                         reply_markup=kb(BACK_HOME) if active else kb([btn("Verify", "hub|verify")], BACK_HOME))
     return True
 
 
@@ -427,63 +460,66 @@ async def answer_gemini(update: Update, context: ContextTypes.DEFAULT_TYPE, stor
     msg = update.effective_message
     try: await msg.delete()                                  # the key never stays in the chat history
     except TelegramError: pass
+    chat_id = update.effective_chat.id
     if not looks_like_key(text):
-        await context.bot.send_message(update.effective_chat.id, "এটা Gemini key-এর মতো মনে হচ্ছে না। ঠিক key আবার পাঠান।", reply_markup=CANCEL_KB); return False
-    note = await context.bot.send_message(update.effective_chat.id, "🧪 key টেস্ট করছি…")
+        await context.bot.send_message(chat_id, "That does not look like a Gemini API key. Send the key again.", reply_markup=CANCEL_KB); return False
+    note = await context.bot.send_message(chat_id, "Testing key...")
     ok, why = await HUB.gemini.check_key(text)
     if not ok:
-        reason = {"auth": "key ঠিক নেই বা permission নেই", "model": "মডেল পাওয়া যায়নি", "timeout": "Gemini সাড়া দেয়নি", "overloaded": "Gemini এখন ব্যস্ত"}.get(why, "টেস্ট কল ব্যর্থ")
-        await note.edit_text(f"❌ key সেভ হয়নি: {reason}। আবার পাঠান।", reply_markup=CANCEL_KB); return False
+        reason = {"auth": "the key is invalid or lacks permission", "model": "the model was not found", "timeout": "Gemini did not respond",
+                  "overloaded": "Gemini is overloaded"}.get(why, "the test call failed")
+        await note.edit_text(f"Key not saved: {reason}. Send the key again.", reply_markup=CANCEL_KB); return False
     await store.put("gemini_key" if kind == "gem_main" else "gemini_backup_key", text.strip())
     HUB.gemini.forget()
-    extra = "\n⚠️ key ঠিক আছে কিন্তু এখন কোটা শেষ।" if why == "quota" else ""
-    which = "প্রধান" if kind == "gem_main" else "ব্যাকআপ"
-    await note.edit_text(f"✅ {which} key সেভ হয়েছে ({mask_key(text)})।{extra}\n🔒 আপনার মেসেজটা মুছে দিয়েছি।", reply_markup=kb([btn("🔑 Gemini key", "hub|gem")], BACK_HOME))
+    extra = "\nNote: the key is valid but its quota is currently exhausted." if why == "quota" else ""
+    which = "Primary" if kind == "gem_main" else "Backup"
+    await note.edit_text(f"{which} key saved ({mask_key(text)}).{extra}\nYour message containing the key was deleted.",
+                         reply_markup=kb([btn("Back to Gemini API", "hub|gem")], BACK_HOME))
     return True
 
 
 async def answer_setting(update: Update, context: ContextTypes.DEFAULT_TYPE, store: Any, kind: str, arg: str, text: str) -> bool:
     msg = update.effective_message
-    async def done(message: str, back: str) -> bool:
-        await msg.reply_text("✅ " + message, reply_markup=kb([btn("← ফিরে যান", back)], BACK_HOME)); return True
+    async def done(message: str, back: str, label: str = "Back") -> bool:
+        await msg.reply_text("Saved. " + message, reply_markup=kb([btn(label, back)], BACK_HOME)); return True
     async def bad(message: str) -> bool:
-        await msg.reply_text("⚠️ " + message, reply_markup=CANCEL_KB); return False
+        await msg.reply_text(message, reply_markup=CANCEL_KB); return False
     if kind == "digest_hour":
         try: hour = int(ascii_digits(text))
-        except ValueError: return await bad("০ থেকে ১১ এর মধ্যে একটা সংখ্যা দিন।")
-        if not 0 <= hour <= 11: return await bad("০ থেকে ১১ এর মধ্যে একটা সংখ্যা দিন।")
-        await store.put("digest_hour", str(hour)); return await done(f"ডাইজেস্ট এখন {bn_num(hour)}:০০ থেকে যাবে।", "hub|set")
+        except ValueError: return await bad("Send a number from 0 to 11.")
+        if not 0 <= hour <= 11: return await bad("Send a number from 0 to 11.")
+        await store.put("digest_hour", str(hour)); return await done(f"The morning digest now goes out from {hour:02d}:00 (Dhaka time).", "hub|set", "Back to Settings")
     if kind == "quiet":
         window = parse_window(text)
-        if not window: return await bad("এই ফরম্যাটে দিন: 23:00-06:00")
+        if not window: return await bad("Use this format: 23:00-06:00")
         await store.put("quiet_start", window[0]); await store.put("quiet_end", window[1]); await store.put("quiet_enabled", "1")
-        return await done(f"কোয়াইট আওয়ার চালু: {window[0]} - {window[1]} (ঢাকা)।", "hub|quiet")
+        return await done(f"Quiet hours are on: {window[0]} to {window[1]} (Dhaka time).", "hub|quiet", "Back to Quiet hours")
     if kind in {"follow_url", "alert_link"}:
         url = parse_url(text)
-        if not url: return await bad("http:// বা https:// দিয়ে শুরু হওয়া একটা লিংক দিন।")
-        await store.put(kind, url); return await done("লিংক সেভ হয়েছে।", "hub|links")
+        if not url: return await bad("Send a link starting with http:// or https://")
+        await store.put(kind, url); return await done("The link was updated.", "hub|links", "Back to Links and tags")
     if kind == "follow_label":
         label = " ".join(text.split())
-        if not 1 <= len(label) <= 40: return await bad("১ থেকে ৪০ অক্ষরের লেখা দিন।")
-        await store.put("follow_label", label); return await done("লেখা সেভ হয়েছে।", "hub|links")
+        if not 1 <= len(label) <= 40: return await bad("Send between 1 and 40 characters.")
+        await store.put("follow_label", label); return await done("The text was updated.", "hub|links", "Back to Links and tags")
     if kind == "coin_add":
         parsed = parse_coin_line(text)
-        if not parsed: return await bad("এভাবে লিখুন: SOL 5  বা  SOL 5 -8")
+        if not parsed: return await bad("Use this format: SOL 5  or  SOL 5 -8")
         base, step, flash = parsed; symbol = f"{base}/USDT"
-        if await hub_market.fetch_snapshot(symbol) is None: return await bad(f"{symbol} এর দাম পাওয়া যায়নি। কয়েনের নাম ঠিক আছে কিনা দেখুন।")
+        if await hub_market.fetch_snapshot(symbol) is None: return await bad(f"No price found for {symbol}. Check the coin symbol.")
         await store.execute("INSERT INTO hub_coins(symbol,step,flash_limit) VALUES($1,$2,$3) ON CONFLICT(symbol) DO UPDATE SET step=EXCLUDED.step, flash_limit=EXCLUDED.flash_limit, last_milestone=NULL, last_price=NULL", symbol, step, flash)
-        return await done(f"{symbol} যোগ হয়েছে: ধাপ ${step:g}, ফ্ল্যাশ {flash:g}%। প্রথম দামটা বেসলাইন হিসেবে ধরা হবে, তাই এখনই অ্যালার্ট যাবে না।", "hub|coins")
+        return await done(f"{symbol} added: step ${step:g}, flash-crash limit {flash:g}%. The current price is the baseline, so no alert is sent right now.", "hub|coins", "Back to Coins")
     if kind == "cstep":
         try: step = float(ascii_digits(text))
-        except ValueError: return await bad("একটা সংখ্যা দিন, যেমন 500")
-        if step <= 0: return await bad("ধাপ শূন্যের বেশি হতে হবে।")
+        except ValueError: return await bad("Send a number, for example 500.")
+        if step <= 0: return await bad("The step must be greater than zero.")
         await store.execute("UPDATE hub_coins SET step=$2, last_milestone=NULL, last_price=NULL WHERE symbol=$1", arg, step)
-        return await done(f"{arg} এর ধাপ এখন ${step:g}। বেসলাইন নতুন করে ধরা হবে।", "hub|coins")
+        return await done(f"{arg} step is now ${step:g}. The baseline restarts from the current price.", "hub|coins", "Back to Coins")
     if kind == "cflash":
         value = parse_flash(text)
-        if value is False: return await bad("যেমন -7 লিখুন, বন্ধ করতে off।")
+        if value is False: return await bad("Send a value such as -7, or off to disable.")
         await store.execute("UPDATE hub_coins SET flash_limit=$2 WHERE symbol=$1", arg, value)
-        return await done(f"{arg} ফ্ল্যাশ ক্র্যাশ: {'বন্ধ' if value is None else f'{value:g}%'}।", "hub|coins")
+        return await done(f"{arg} flash-crash limit: {'off' if value is None else f'{value:g}%'}.", "hub|coins", "Back to Coins")
     return True
 
 
@@ -503,8 +539,8 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if active: await HUB.notify_admins(message)
     elif status == "active":
         perms = await check_permissions(context.bot, change.chat.id)
-        if not perms.ok: await HUB.mark_lost("বট অ্যাডমিন নেই বা Post Messages পারমিশন নেই")
-        elif perms.warnings(): await HUB.notify_admins("ℹ️ পারমিশন বদলেছে।\n" + "\n".join(perms.warnings()), key="perm-warn", every=3600)
+        if not perms.ok: await HUB.mark_lost("the bot is no longer an admin or lost Post Messages")
+        elif perms.warnings(): await HUB.notify_admins("<b>Channel permissions changed</b>\n" + "\n".join(esc(w) for w in perms.warnings()), key="perm-warn", every=3600)
 
 
 async def watch_channel() -> None:
@@ -516,11 +552,11 @@ async def watch_channel() -> None:
     perms = await check_permissions(HUB.bot, int(state["channel_id"]))
     if state["channel_status"] == "active":
         if perms.error and "chat not found" not in perms.error.lower() and "forbidden" not in perms.error.lower(): return   # network hiccup: judge next time
-        if not perms.ok: await HUB.mark_lost(perms.error or "বট অ্যাডমিন নেই বা Post Messages পারমিশন নেই")
-        elif perms.warnings(): await HUB.notify_admins("ℹ️ পারমিশন কম আছে।\n" + "\n".join(perms.warnings()), key="perm-warn", every=24 * 3600)
+        if not perms.ok: await HUB.mark_lost(perms.error or "the bot is no longer an admin or lost Post Messages")
+        elif perms.warnings(): await HUB.notify_admins("<b>Limited channel permissions</b>\n" + "\n".join(esc(w) for w in perms.warnings()), key="perm-warn", every=24 * 3600)
     elif perms.ok:
         await activate(store)
-        await HUB.notify_admins("✅ বট আবার চ্যানেলে অ্যাডমিন, পোস্ট আবার শুরু হয়েছে।\n" + success_text(state, perms))
+        await HUB.notify_admins("<b>Reconnected</b>\nThe bot is an admin again and publishing has resumed.\n\n" + success_text(state, perms))
 
 
 # ---------------------------------------------------------------- wiring (called from bot.py)

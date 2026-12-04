@@ -181,13 +181,13 @@ def classify_gemini_error(exc: BaseException) -> str:
 
 
 FAILURE_TEXT = {
-    "auth": "🔑 Gemini API key কাজ করছে না (invalid বা permission নেই)। নিউজ/ইভেন্ট বিশ্লেষণ থেমে আছে। নিচের বাটন থেকে নতুন key দিন।",
-    "nokey": "🔑 কোনো Gemini API key সেট করা নেই। নিচের বাটন থেকে key দিন।",
-    "quota": "⏳ Gemini কোটা/রেট লিমিট শেষ। ব্যাকআপ key থাকলে সেটা চলত, না থাকায় বিশ্লেষণ থেমে আছে। ব্যাকআপ key দিন বা একটু অপেক্ষা করুন।",
-    "model": "⚠️ Gemini মডেল পাওয়া যায়নি। HUB_GEMINI_MODEL / HUB_GEMINI_FALLBACK_MODEL ভ্যারিয়েবল পরীক্ষা করুন।",
-    "overloaded": "⚠️ Gemini এখন অতিরিক্ত ব্যস্ত, কিছুক্ষণ পর আবার চেষ্টা হবে।",
-    "timeout": "⚠️ Gemini সাড়া দিচ্ছে না (timeout), আবার চেষ্টা হবে।",
-    "other": "⚠️ Gemini কল ব্যর্থ হয়েছে, আবার চেষ্টা হবে।",
+    "auth": "<b>Gemini API key rejected</b>\nThe key is invalid or lacks permission. News and event analysis are paused until a valid key is set.",
+    "nokey": "<b>No Gemini API key configured</b>\nNews and event analysis are paused. Add a key to resume.",
+    "quota": "<b>Gemini quota exhausted</b>\nNo working backup key was available, so analysis is paused. Add a backup key or wait for the quota to reset.",
+    "model": "<b>Gemini model not found</b>\nCheck the HUB_GEMINI_MODEL and HUB_GEMINI_FALLBACK_MODEL variables.",
+    "overloaded": "<b>Gemini is overloaded</b>\nRequests will be retried automatically.",
+    "timeout": "<b>Gemini did not respond</b>\nRequests will be retried automatically.",
+    "other": "<b>Gemini request failed</b>\nRequests will be retried automatically.",
 }
 
 
@@ -248,7 +248,7 @@ class GeminiPool:
                     continue
                 self._blocked.pop(key, None)
                 if label == "backup" and self.last_ok_label != "backup":
-                    await self.hub.notify_admins("ℹ️ Gemini প্রধান key কাজ করছে না, ব্যাকআপ key দিয়ে চলছে।", key="gem-backup", every=6 * 3600)
+                    await self.hub.notify_admins("<b>Running on the backup Gemini key</b>\nThe primary key is not working. Check it in the Gemini API menu.", key="gem-backup", every=6 * 3600)
                 self.last_ok_label, self.last_ok_at = label, time.time()
                 return text
         await self._failed(worst)
@@ -398,7 +398,7 @@ class HubRuntime:
             self._notified[key] = now
         if gemini_button and reply_markup is None:
             from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Gemini key বদলান", callback_data="hub|gem")]])
+            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("Open Gemini API settings", callback_data="hub|gem")]])
         for admin_id in self.admin_ids:
             try: await self.bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
             except Exception as exc:  # noqa: BLE001 - one blocked admin must not stop the rest
@@ -426,8 +426,8 @@ class HubRuntime:
         log.warning("Hub channel lost: %s", reason)
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         title = esc(await store.get("channel_title") or await store.get("channel_username") or "channel")
-        await self.notify_admins(f"⚠️ {title} চ্যানেলে বট আর পোস্ট করতে পারছে না ({esc(reason[:120])})।\nবটকে আবার অ্যাডমিন বানিয়ে নিচের বাটনে যাচাই করুন। ততক্ষণ পোস্ট বন্ধ থাকবে।",
-                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 যাচাই করুন", callback_data="hub|verify")]]))
+        await self.notify_admins(f"<b>Channel connection lost</b>\n{title}: the bot can no longer post ({esc(reason[:120])}).\nRestore the bot's admin rights (Post Messages) and tap Verify. Posting is paused until then.",
+                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Verify channel", callback_data="hub|verify")]]))
 
     async def footer(self) -> Footer:
         store = await self.ensure_store()

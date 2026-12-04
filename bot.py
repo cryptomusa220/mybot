@@ -3723,7 +3723,7 @@ def _btn(text: str, data: str) -> Any: return InlineKeyboardButton(text, callbac
 
 
 def admin_home_ui() -> tuple[str, Any]:
-    return "🛠 Admin Panel", InlineKeyboardMarkup([[_btn("Pending Requests", "admpending|0"), _btn("Users", "adminusers|0")], [_btn("System Health", "adminhealth")], [_btn("📡 Channel Hub", "hub|home")]])
+    return "🛠 Admin Panel", InlineKeyboardMarkup([[_btn("Pending Requests", "admpending|0"), _btn("Users", "adminusers|0")], [_btn("System Health", "adminhealth")], [_btn("Channel Hub", "hub|home")]])
 
 
 def admin_nav(prefix: str, page: int, has_next: bool, rows: list[list[Any]]) -> Any:
