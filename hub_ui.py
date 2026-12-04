@@ -5,6 +5,7 @@ the bot asks to be added as a channel admin -> it notices by itself (or on the "
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -279,14 +280,25 @@ async def send_or_edit(update: Update, text: str, markup: InlineKeyboardMarkup |
     await update.effective_chat.send_message(text, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
-def set_pending(context: ContextTypes.DEFAULT_TYPE, kind: str, arg: str = "") -> None:
-    context.user_data["hub_pending"] = {"kind": kind, "arg": arg, "at": time.time()}
+def _uid(update: Update) -> int: return update.effective_user.id if update.effective_user else 0
 
 
-def get_pending(context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any] | None:
-    p = context.user_data.get("hub_pending")
-    if p and time.time() - p["at"] > PENDING_TTL: context.user_data.pop("hub_pending", None); return None
+async def set_pending(update: Update, store: Any, kind: str, arg: str = "") -> None:
+    """Remember what the admin is about to type. Kept in the database so a bot restart does not lose it."""
+    await store.put(f"pending_{_uid(update)}", json.dumps({"kind": kind, "arg": arg, "at": time.time()}))
+
+
+async def get_pending(update: Update, store: Any) -> dict[str, Any] | None:
+    raw = await store.get(f"pending_{_uid(update)}")
+    if not raw: return None
+    try: p = json.loads(raw)
+    except ValueError: p = None
+    if not p or time.time() - p["at"] > PENDING_TTL:
+        await clear_pending(update, store); return None
     return p
+
+
+async def clear_pending(update: Update, store: Any) -> None: await store.put(f"pending_{_uid(update)}", None)
 
 
 # ---------------------------------------------------------------- command + buttons
@@ -299,9 +311,9 @@ async def need_db(update: Update) -> Any:
 
 async def cmd_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update): await update.effective_message.reply_text("এই মেনু শুধু Admin ব্যবহার করতে পারবেন।"); return
-    context.user_data.pop("hub_pending", None)
     store = await need_db(update)
     if store is not None:
+        await clear_pending(update, store)
         text, markup = await home_screen(store); await send_or_edit(update, text, markup)
 
 
@@ -322,13 +334,13 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
     if store is None: return
     act = a[0] if a else "home"
     bot = context.bot
-    if act != "ask" and act not in {"gemset", "chan"}: context.user_data.pop("hub_pending", None)
+    if act != "ask" and act not in {"gemset", "chan"}: await clear_pending(update, store)
     if act == "home":
         text, markup = await home_screen(store); await send_or_edit(update, text, markup)
     elif act == "cancel":
-        context.user_data.pop("hub_pending", None); text, markup = await home_screen(store); await send_or_edit(update, text, markup)
+        await clear_pending(update, store); text, markup = await home_screen(store); await send_or_edit(update, text, markup)
     elif act == "chan":
-        set_pending(context, "channel"); await send_or_edit(update, PROMPTS["channel"], CANCEL_KB)
+        await set_pending(update, store, "channel"); await send_or_edit(update, PROMPTS["channel"], CANCEL_KB)
     elif act == "verify":
         state = await channel_state(store)
         if not state["channel_id"]: text, markup = await home_screen(store); await send_or_edit(update, text, markup); return
@@ -337,7 +349,8 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
     elif act == "gem":
         text, markup = await gemini_screen(store); await send_or_edit(update, text, markup)
     elif act == "gemset":
-        set_pending(context, "gem_backup" if a[1] == "backup" else "gem_main"); await send_or_edit(update, PROMPTS[context.user_data["hub_pending"]["kind"]], CANCEL_KB)
+        kind = "gem_backup" if a[1] == "backup" else "gem_main"
+        await set_pending(update, store, kind); await send_or_edit(update, PROMPTS[kind], CANCEL_KB)
     elif act == "gemdel":
         await store.put("gemini_backup_key", None); HUB.gemini.forget(); text, markup = await gemini_screen(store); await send_or_edit(update, text, markup)
     elif act == "gemtest":
@@ -355,7 +368,7 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
         await store.execute("DELETE FROM hub_coins WHERE symbol=$1", a[1]); text, markup = await coins_screen(store); await send_or_edit(update, text, markup)
     elif act == "ask":
         kind, arg = a[1], (a[2] if len(a) > 2 else "")
-        set_pending(context, kind, arg); await send_or_edit(update, PROMPTS[kind], CANCEL_KB)
+        await set_pending(update, store, kind, arg); await send_or_edit(update, PROMPTS[kind], CANCEL_KB)
     elif act == "quiet":
         on = await store.get("quiet_enabled") == "1"
         text = f"🌙 <b>কোয়াইট আওয়ার</b>\nএখন: {'চালু ' + esc(await store.get('quiet_start')) + ' - ' + esc(await store.get('quiet_end')) + ' (ঢাকা)' if on else 'বন্ধ'}\nএই সময়ে শুধু নিউজ পোস্ট বন্ধ থাকবে। প্রাইস, ইভেন্ট, ডাইজেস্ট ও হিটম্যাপ চলবে।"
@@ -373,10 +386,11 @@ async def route(update: Update, context: ContextTypes.DEFAULT_TYPE, a: list[str]
 
 # ---------------------------------------------------------------- typed answers
 async def on_pending_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    pending = get_pending(context)
-    if not pending or not is_admin(update) or update.effective_chat.type != "private": return
+    if not is_admin(update) or update.effective_chat.type != "private": return
     store = await HUB.ensure_store()
     if store is None: return
+    pending = await get_pending(update, store)
+    if not pending: return
     msg = update.effective_message
     kind, arg = pending["kind"], pending["arg"]
     text = (msg.text or "").strip()
@@ -387,7 +401,7 @@ async def on_pending_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except ApplicationHandlerStop: raise
     except Exception as exc:  # noqa: BLE001
         log.exception("Hub input error: %s", exc); await msg.reply_text(f"⚠️ সমস্যা হয়েছে: {exc}"[:300]); done = False
-    if done: context.user_data.pop("hub_pending", None)
+    if done: await clear_pending(update, store)
     raise ApplicationHandlerStop
 
 

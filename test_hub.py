@@ -714,3 +714,18 @@ def test_screens_render():
         text, _ = await hub_ui.gemini_screen(store)
         assert "AIza…1234" in text and "ABCDEFGHIJKLMN" not in text                          # keys are never shown in full
     with_hub(body)
+
+
+@needs_db
+def test_pending_input_survives_restart_and_expires():
+    upd = SimpleNamespace(effective_user=SimpleNamespace(id=1))
+    async def body(store, bot):
+        assert await hub_ui.get_pending(upd, store) is None
+        await hub_ui.set_pending(upd, store, "channel")
+        again = await hub_ui.get_pending(upd, store)                 # read back through the database, not memory
+        assert again and again["kind"] == "channel"
+        await store.put("pending_1", '{"kind": "channel", "arg": "", "at": 1}')
+        assert await hub_ui.get_pending(upd, store) is None          # older than 10 minutes
+        await hub_ui.set_pending(upd, store, "cstep", "BTC/USDT"); await hub_ui.clear_pending(upd, store)
+        assert await hub_ui.get_pending(upd, store) is None
+    with_hub(body)
