@@ -118,6 +118,8 @@ from perf_stats import LatencyStats, fmt as fmt_latency, loop_lag_probe
 from pro_features import TTLCache, data_quality, event_fingerprint, explainable_score, retest_state  # noqa: E402
 from pro_quant import (_f, add_indicators, imbalances, liquidity, patterns, position_size, snapshot, structure,  # noqa: E402
                        swings, volume_profile)
+import hub_ui  # noqa: E402  Channel Hub: the /channel menu and its automatic channel posts (hub_*.py)
+from hub_core import HUB  # noqa: E402
 
 load_dotenv()
 logging.basicConfig(
@@ -3720,7 +3722,7 @@ def _btn(text: str, data: str) -> Any: return InlineKeyboardButton(text, callbac
 
 
 def admin_home_ui() -> tuple[str, Any]:
-    return "🛠 Admin Panel", InlineKeyboardMarkup([[_btn("Pending Requests", "admpending|0"), _btn("Users", "adminusers|0")], [_btn("System Health", "adminhealth")]])
+    return "🛠 Admin Panel", InlineKeyboardMarkup([[_btn("Pending Requests", "admpending|0"), _btn("Users", "adminusers|0")], [_btn("System Health", "adminhealth")], [_btn("📡 Channel Hub", "hub|home")]])
 
 
 def admin_nav(prefix: str, page: int, has_next: bool, rows: list[list[Any]]) -> Any:
@@ -6289,7 +6291,7 @@ PRO_COMMANDS=[BotCommand("start","Bot শুরু করুন"),BotCommand("gu
  BotCommand("watchlist_remove","Watchlist থেকে coin বাদ"),BotCommand("watchlist_clear","Watchlist পরিষ্কার"),
  BotCommand("scanner","Breakout candidates"),BotCommand("history","Breakout history"),BotCommand("futures","Futures Trade Manager"),
  BotCommand("sell","Portfolio-তে বিক্রি"),BotCommand("portfolio","Portfolio ও PnL"),BotCommand("market","Market summary")]
-ADMIN_COMMANDS=PRO_COMMANDS+[BotCommand("price_alert","Channel price card ON/Update"),BotCommand("price_alerts","Channel price card ON/OFF list"),BotCommand("admin","Admin panel"),BotCommand("stats","System statistics")]
+ADMIN_COMMANDS=PRO_COMMANDS+[BotCommand("price_alert","Channel price card ON/Update"),BotCommand("price_alerts","Channel price card ON/OFF list"),BotCommand("channel","Channel Hub: auto channel posts"),BotCommand("admin","Admin panel"),BotCommand("stats","System statistics")]
 
 async def set_user_menu(bot: Any,user_id:int,plan:str) -> None:
     if user_id in ADMIN_IDS and plan!="blocked": plan="admin"          # an admin always keeps the admin menu
@@ -6299,6 +6301,7 @@ async def set_user_menu(bot: Any,user_id:int,plan:str) -> None:
 
 async def post_init(application: Application) -> None:
     if BOT: await BOT.init_db()
+    await hub_ui.startup(application)   # Channel Hub tables (needs the database pool from init_db)
     if BOT: BOT.market_warmup_task = asyncio.create_task(BOT.warm_markets())   # typo correction needs the real ticker list
     await application.bot.set_my_commands(PUBLIC_COMMANDS)
     for admin_id in ADMIN_IDS: await set_user_menu(application.bot,admin_id,"admin")
@@ -6317,6 +6320,7 @@ async def post_init(application: Application) -> None:
         jq.run_repeating(guarded_job(portfolio_refresh_job), interval=PF_REFRESH_SECONDS, first=PF_REFRESH_SECONDS, name="portfolio-refresh")
         jq.run_repeating(guarded_job(retention_job), interval=21600, first=300, name="analyses-retention")
         jq.run_repeating(guarded_job(db_keepalive_job), interval=45, first=10, name="db-keepalive")
+        hub_ui.register_jobs(jq, guarded_job)
         application.bot_data["lag_probe"] = asyncio.create_task(loop_lag_probe(STATS))
 
 async def db_keepalive_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -6351,6 +6355,10 @@ def main() -> None:
     if not TOKEN or not GEMINI_KEY:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY environment variables.")
     BOT = AnalystBot()
+    HUB.configure(get_db=lambda: BOT.db if BOT else None, admin_ids=ADMIN_IDS, exchange_pool=lambda: BOT.pool if BOT else None,
+                  make_card=make_price_card, fetch_logo=fetch_coin_logo, env_gemini_key=GEMINI_KEY,
+                  primary_model=os.getenv("HUB_GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+                  fallback_model=os.getenv("HUB_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip())
     if SENTRY_DSN:
         try:
             import sentry_sdk
@@ -6397,6 +6405,7 @@ def main() -> None:
     app.add_handler(CommandHandler("watchlist_remove", protected(watchlist_remove_command)))
     app.add_handler(CommandHandler("watchlist_clear", protected(watchlist_clear_command)))
     app.add_handler(CommandHandler("admin", admin_command))
+    for hub_handler, hub_group in hub_ui.handlers(): app.add_handler(hub_handler, hub_group)
     app.add_handler(CommandHandler("user", user_search_command))
     app.add_handler(CommandHandler("stats", admin_stats_command))
     app.add_handler(CommandHandler("approve", approve_command))

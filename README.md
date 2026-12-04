@@ -19,9 +19,21 @@ TradingView-style chart plus a written report. This is analysis software, **not 
 | `pro_quant.py` | Indicators, market structure, liquidity, imbalances, volume profile, position size |
 | `pro_features.py` | TTL cache, retest state, explainable score, data quality, event fingerprint |
 | `perf_stats.py` | Latency recorder (handlers, Gemini) and event-loop lag probe behind the admin `/health` command |
+| `hub_core.py`, `hub_news.py`, `hub_market.py`, `hub_ui.py` | Channel Hub (see below): storage, Gemini key manager, news, price/event/digest/heatmap posts, the `/channel` menu |
 | `test_*.py` | pytest suite |
 
 `bot.py` imports the two `pro_*` modules, so there is a single copy of that logic.
+
+## Channel Hub (`/channel`, admins only)
+An automatic poster for one Telegram channel, controlled entirely from the bot. It does not touch the analyst features above.
+
+Setup: send `/channel`, press the channel button, send the channel `@username` (private channel: forward any post). Make the bot a channel admin (Post Messages required; Edit and Delete Messages recommended). The bot notices by itself, DMs the admins, and starts posting.
+
+Always on: translated crypto news (RSS and public Telegram channels, 5-minute freshness, duplicate-story filter), price milestone cards (uses the bot's own price card), flash-crash alerts, economic event alerts (pinned, edited at T-30, impact after the result), morning digest, US market-open heatmap. Every post ends with the clickable "Follow" line.
+
+From the menu: Gemini API key (main and backup, masked, your message is deleted, validated before saving, automatic switch to the backup and an admin DM when a key fails), channel guard (DM if the bot is removed or loses permission), coins with step and flash limit, digest hour, quiet hours (news only), links and tags, card number mode, US heatmap days. Settings live in PostgreSQL (`hub_*` tables, created automatically).
+
+Optional variables: `HUB_GEMINI_MODEL` (default `gemini-3.5-flash-lite`), `HUB_GEMINI_FALLBACK_MODEL` (default `gemini-3.1-flash-lite`). Without a key saved in the menu the hub uses `GEMINI_API_KEY`.
 
 ### Performance notes
 Admin `/health` shows live DB / exchange / Telegram round-trip times, event-loop lag, p50/p95 per handler and Gemini calls, and a list of recent responses slower than 3 s. Plan and settings lookups are cached for 15-30 s (and cleared on every write), tickers for 3 s, RSS headlines for 5 min, per-coin futures context for 2 min, and BTC/ETH/multi-timeframe indicator snapshots per closed candle.

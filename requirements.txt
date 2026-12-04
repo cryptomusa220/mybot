@@ -10,4 +10,5 @@ numpy==2.2.6
 aiohttp==3.14.3
 feedparser==6.0.11
 python-dotenv==1.2.3
+beautifulsoup4==4.15.0
 six==1.17.0
