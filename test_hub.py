@@ -4,6 +4,7 @@ Pure logic runs everywhere. The scenario tests need PostgreSQL: set HUB_TEST_DAT
 """
 import asyncio
 import io
+import re
 import json
 import os
 import random
@@ -51,6 +52,7 @@ def test_parse_coin_line_flash_window_url_key():
     assert hub_ui.parse_window("25:00-06:00") is None
     assert hub_ui.parse_url("https://t.me/x") and hub_ui.parse_url("t.me/x") is None
     assert hub_ui.looks_like_key("AIzaSyA" + "b" * 30) and not hub_ui.looks_like_key("hello world")
+    assert hub_ui.looks_like_key("AQ.Ab8RN6K" + "x" * 30)                       # newer Gemini keys contain a dot
 
 
 def test_mask_and_windows():
@@ -255,7 +257,7 @@ def test_gemini_main_works_and_model_fallback():
 def test_gemini_switches_to_backup_key_and_tells_admins_once():
     rt, factory, notes = make_runtime({"KEY-MAIN": Exception("403 API key not valid"), "KEY-BACKUP": "from backup"}, backup="KEY-BACKUP")
     assert run(rt.gemini.generate("p")) == "from backup" and rt.gemini.last_ok_label == "backup"
-    assert any("ব্যাকআপ key দিয়ে চলছে" in t for t, _ in notes)
+    assert any("Running on the backup Gemini key" in t for t, _ in notes)
     n_calls = len(factory.calls)
     assert run(rt.gemini.generate("p")) == "from backup"
     assert [k for k, _ in factory.calls[n_calls:]] == ["KEY-BACKUP"]           # the dead main key is not hammered on every call
@@ -671,15 +673,15 @@ def test_channel_connect_flow_activation_and_watch():
         assert not active and "mybot_bot" in message and "Post Messages" in message and await store.get("channel_status") == "waiting"
         bot.member = SimpleNamespace(status="administrator", can_post_messages=False, can_edit_messages=True, can_delete_messages=True)
         active, message = await hub_ui.verify_and_activate(bot, store)
-        assert not active and "Post Messages" in message
+        assert not active and "Post Messages is off" in message
         bot.member = SimpleNamespace(status="administrator", can_post_messages=True, can_edit_messages=False, can_delete_messages=True)
         active, message = await hub_ui.verify_and_activate(bot, store)
-        assert active and "হয়ে গেছে" in message and "Edit Messages নেই" in message and await store.get("channel_status") == "active"
+        assert active and "Channel connected" in message and "Edit Messages is off" in message and await store.get("channel_status") == "active"
         assert await store.get("channel_activated_at")
         # the bot gets demoted: the watcher marks the channel lost and DMs the admin; being re-added recovers it by itself
         bot.member = SimpleNamespace(status="member")
         await hub_ui.watch_channel()
-        assert await store.get("channel_status") == "lost" and any(c[1][0] == 1 and "পোস্ট করতে পারছে না" in c[1][1] for c in bot.of("send_message"))
+        assert await store.get("channel_status") == "lost" and any(c[1][0] == 1 and "Channel connection lost" in c[1][1] for c in bot.of("send_message"))
         bot.member = SimpleNamespace(status="administrator", can_post_messages=True, can_edit_messages=True, can_delete_messages=True)
         await hub_ui.watch_channel()
         assert await store.get("channel_status") == "active"
@@ -731,11 +733,13 @@ def test_screens_render():
     async def body(store, bot):
         for screen in (hub_ui.home_screen, hub_ui.gemini_screen, hub_ui.settings_screen, hub_ui.coins_screen):
             text, markup = await screen(store)
-            assert text and markup.inline_keyboard
+            assert text and markup.inline_keyboard and not re.search(r"[\u0980-\u09ff]", text), "menu text must be English"
             for row in markup.inline_keyboard:
                 for button in row: assert len(button.callback_data.encode()) <= 64, button.callback_data
+        text, _ = await hub_ui.home_screen(store, bot)
+        assert "all features enabled" in text and "Active" in text and "Post, Edit, Delete" in text and "Configured" in text and "(server default)" in text
+        assert "Never" in text                                                                # nothing posted yet
         text, _ = await hub_ui.home_screen(store)
-        assert "৬টি ফিচার সবসময় চালু" in text and "AI" not in text.replace("AIza", "")
         await store.put("gemini_key", "AIzaSyABCDEFGHIJKLMN1234"); HUB.gemini.forget()
         text, _ = await hub_ui.gemini_screen(store)
         assert "AIza…1234" in text and "ABCDEFGHIJKLMN" not in text                          # keys are never shown in full
