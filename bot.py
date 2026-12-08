@@ -23,7 +23,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import zlib
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -3346,13 +3346,52 @@ async def delete_message_after(message: Any, seconds: int = 30) -> None:
     except Exception: pass
 
 
-async def send_long(message: Any, text: str) -> None:
-    """Send every character as numbered plain-text parts below Telegram's limit."""
+def _analysis_parts(text: str) -> list[str]:
+    """The explanation split into numbered plain-text parts below Telegram's limit (nothing is dropped)."""
     chunks = split_telegram_text(text)
     total = len(chunks)
-    for index, chunk in enumerate(chunks, 1):
-        header = f"বিশ্লেষণ — অংশ {index}/{total}\n\n" if total > 1 else ""
-        await message.reply_text(header + chunk, disable_web_page_preview=True)
+    return [(f"বিশ্লেষণ — অংশ {index}/{total}\n\n" if total > 1 else "") + chunk for index, chunk in enumerate(chunks, 1)]
+
+
+async def send_long(message: Any, text: str) -> list[Any]:
+    """Send every character as numbered plain-text parts below Telegram's limit. Returns the sent messages."""
+    return [await message.reply_text(part, disable_web_page_preview=True) for part in _analysis_parts(text)]
+
+
+# Which explanation messages belong to which chart message: (chat_id, chart message id) -> [explanation message ids].
+# A timeframe button edits the chart AND these messages in place instead of sending new ones. Bounded, in memory.
+ANALYSIS_TEXT_MSGS: "OrderedDict[tuple[int, int], list[int]]" = OrderedDict()
+ANALYSIS_BUSY: set[tuple[int, int]] = set()      # chart messages whose button tap is being processed (double taps are ignored)
+ANALYSIS_NOTICE_SECONDS = 15.0                   # an error notice shown during an in-place refresh disappears by itself
+
+
+def remember_analysis_text(chat_id: int, chart_message_id: int, message_ids: list[int]) -> None:
+    key = (chat_id, chart_message_id)
+    ANALYSIS_TEXT_MSGS[key] = list(message_ids); ANALYSIS_TEXT_MSGS.move_to_end(key)
+    while len(ANALYSIS_TEXT_MSGS) > 500: ANALYSIS_TEXT_MSGS.popitem(last=False)
+
+
+async def edit_analysis_text(chart_message: Any, text: str) -> None:
+    """Rewrite the explanation under ``chart_message`` in place. Parts that no longer exist are sent fresh, surplus old
+    parts are deleted. Without a record (e.g. after a restart) the explanation is sent as new messages, as before."""
+    bot, chat_id = chart_message.get_bot(), chart_message.chat_id
+    old = list(ANALYSIS_TEXT_MSGS.get((chat_id, chart_message.message_id), []))
+    ids: list[int] = []
+    parts = _analysis_parts(text)
+    for index, part in enumerate(parts):
+        if index < len(old):
+            try:
+                await bot.edit_message_text(part, chat_id=chat_id, message_id=old[index], disable_web_page_preview=True)
+                ids.append(old[index]); continue
+            except BadRequest as exc:
+                if "not modified" in str(exc).lower(): ids.append(old[index]); continue
+                log.info("Explanation part %s/%s cannot be edited (%s); sending a new one", chat_id, old[index], exc)
+        ids.append((await chart_message.reply_text(part, disable_web_page_preview=True)).message_id)
+    for surplus in old[len(parts):]:
+        try: await bot.delete_message(chat_id, surplus)
+        except Exception: pass                                                    # noqa: BLE001 - already gone is fine
+    remember_analysis_text(chat_id, chart_message.message_id, ids)
+
 
 def apply_confirmation_mode(result: dict[str,Any], mode: str) -> None:
     q=result["quant"]; b=q["breakout"]; price=q["last"]
@@ -3434,15 +3473,28 @@ def quick_report(request: Request, result: dict[str,Any]) -> str:
             f"Confirmation: candle close, volume এবং candle body প্রয়োজন।\n\nএটি আর্থিক পরামর্শ নয়।")
 
 
-async def run_request(update: Update, request: Request) -> None:
+async def run_request(update: Update, request: Request, edit_target: Any = None) -> None:
+    """Analyse and show a chart. With ``edit_target`` (the chart message a timeframe button sits on) nothing new is sent:
+    that chart message (photo, caption, buttons) and its explanation messages are edited in place."""
     assert BOT is not None
     message = update.effective_message
+    editing = edit_target is not None
+    edit_key = (edit_target.chat_id, edit_target.message_id) if editing else None
+    if editing:
+        if edit_key in ANALYSIS_BUSY: return                         # the previous tap on this chart is still loading
+        ANALYSIS_BUSY.add(edit_key)
     uid = update.effective_user.id if update.effective_user else None
-    settings = await BOT.user_settings(uid); lang = lang_of(settings)
-    label = f"{request.symbol} • {tf_label(request.timeframe)}" + (f" • {range_label(request.range_days)}" if request.range_days else "")
-    status = await message.reply_text(tr(lang, f"⏳ {label} বিশ্লেষণ করছি…", f"⏳ Analysing {label}…"))
+    status = None; lang = "bn"
     try:
-        if request.note: await message.reply_text("ℹ️ " + request.note)
+        settings = await BOT.user_settings(uid); lang = lang_of(settings)
+        label = f"{request.symbol} • {tf_label(request.timeframe)}" + (f" • {range_label(request.range_days)}" if request.range_days else "")
+        if not editing: status = await message.reply_text(tr(lang, f"⏳ {label} বিশ্লেষণ করছি…", f"⏳ Analysing {label}…"))
+
+        async def notice(text: str, **kwargs: Any) -> None:
+            sent = await message.reply_text(text, **kwargs)
+            if editing: await CLEANER.track_message(sent, ANALYSIS_NOTICE_SECONDS)   # errors during an in-place refresh vanish
+
+        if request.note and not editing: await message.reply_text("ℹ️ " + request.note)
         async with BOT.semaphore:
             fire(message.chat.send_action(ChatAction.TYPING))       # cosmetic: never make the user wait for it
             frame,live = await asyncio.gather(BOT.fetch_candles(request),BOT.fetch_live_price(request.symbol))
@@ -3482,19 +3534,30 @@ async def run_request(update: Update, request: Request) -> None:
                    f"{tr(lang,'বর্তমান অবস্থা','Status')}: {state_text}\n"
                    f"{tr(lang,'উপরের ট্রিগার','Upper trigger')}: {bo['bullish_trigger']:.8g}\n{tr(lang,'নিচের ট্রিগার','Lower trigger')}: {bo['bearish_trigger']:.8g}\n"
                    f"{tr(lang,'সম্পূর্ণ ব্যাখ্যা নিচের বার্তায় দেওয়া হয়েছে।','Full explanation is in the next message.')}")
-        await message.reply_photo(photo=image, caption=caption, reply_markup=analysis_keyboard(request.symbol, request.timeframe))
-        await send_long(message, result["analysis_bn"])
+        keyboard = analysis_keyboard(request.symbol, request.timeframe)
+        if editing:
+            if request.note: caption = f"ℹ️ {request.note}\n{caption}"
+            try: await edit_target.edit_media(media=InputMediaPhoto(media=image, caption=caption[:1024]), reply_markup=keyboard)
+            except BadRequest as exc:
+                if "not modified" not in str(exc).lower(): raise
+            await edit_analysis_text(edit_target, result["analysis_bn"])
+        else:
+            chart = await message.reply_photo(photo=image, caption=caption, reply_markup=keyboard)
+            sent = await send_long(message, result["analysis_bn"])
+            remember_analysis_text(chart.chat_id, chart.message_id, [m.message_id for m in sent])
     except UserInputError as exc:
-        await message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+        await notice(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
     except Exception as exc:
         log.exception("Unhandled analysis failure for user=%s", uid)
         await notify_admins_error(update.get_bot(), f"Analysis failed {request.symbol} {request.timeframe}", exc)
-        await message.reply_text(tr(lang,"❌ অপ্রত্যাশিত ত্রুটি হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।","❌ Unexpected error. Please try again shortly."))
+        await notice(tr(lang,"❌ অপ্রত্যাশিত ত্রুটি হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।","❌ Unexpected error. Please try again shortly."))
     finally:
-        try:
-            await status.delete()
-        except BadRequest:
-            pass
+        if editing: ANALYSIS_BUSY.discard(edit_key)
+        if status is not None:
+            try:
+                await status.delete()
+            except BadRequest:
+                pass
 
 
 def _card_font(size: int,bold: bool=False) -> Any:
@@ -3819,7 +3882,8 @@ def is_menu_callback(update: Any) -> bool:
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     assert BOT is not None
-    q=update.callback_query; await q.answer(); data=q.data or ""
+    q=update.callback_query; data=q.data or ""
+    await q.answer("⏳ Loading…" if data.startswith("an|") else None)   # a timeframe button refreshes the chart in place: show a toast meanwhile
     parts=data.split("|")
     public_callback=data in {"myplan","subscriptions","guidehome","trial"} or parts[0] in {"sub","subreq","guide","gitem"}
     if not public_callback and not await BOT.has_access(update.effective_user.id):
@@ -3925,7 +3989,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 if "not modified" not in str(exc).lower(): raise
             return
         if parts[0]=="an" and len(parts)==3:
-            await run_request(update,Request(BOT._normalize_symbol(parts[1]),BOT._normalize_tf(parts[2]))); return
+            # On a chart (photo) message the same message is edited; on any other message (watchlist, alerts...) a new chart is sent.
+            chart=q.message if getattr(q.message,"photo",None) else None
+            await run_request(update,Request(BOT._normalize_symbol(parts[1]),BOT._normalize_tf(parts[2])),edit_target=chart); return
         if parts[0]=="rg" and len(parts)==3 and parts[2].isdigit() and 1<=int(parts[2])<=MAX_RANGE_DAYS:
             await run_request(update,BOT.build_request(BOT._normalize_symbol(parts[1]),None,int(parts[2]),f"{parts[1]} {parts[2]} days")); return
         if parts[0]=="nlu" and len(parts)==3:

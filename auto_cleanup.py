@@ -3,6 +3,8 @@
 What disappears (after ADMIN_MESSAGE_TTL_SECONDS, default 10):
   * menu, guide, help, settings and similar "no work" pages, marked with ``ephemeral`` (bot.py, hub_ui.py)
   * system notices sent to the admins (Gemini quota/key alerts, error reports), via ``CLEANER.track_message``
+  * the admin's own command message that opened such a page (/start, /guide, /help ...): the bot deletes it as well,
+    so the chat is left clean. Typed analysis requests ("btc 4h") are NOT touched: they have a result.
 What never disappears: channel posts (channel chat ids are negative), other users' chats, analysis charts and reports,
 price alerts, portfolio and payment messages.
 
@@ -48,10 +50,26 @@ def message_ttl_seconds() -> float:
     return max(seconds, 0.0)
 
 
+def _track_user_message(args: tuple[Any, ...]) -> None:
+    """Schedule the admin's own command message (the update's ``message``, never a button tap) for deletion.
+    Fire-and-forget and defensive: cleanup must never break the handler."""
+    try:
+        update = args[0] if args else None
+        context = args[1] if len(args) > 1 else None
+        message = getattr(update, "message", None)
+        bot = getattr(context, "bot", None)
+        if message is None or bot is None or not CLEANER.is_admin_chat(getattr(message, "chat_id", None)): return
+        CLEANER.track_later(message, bot)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Could not schedule deletion of the user's message: %s", exc)
+
+
 def ephemeral(handler: Callable[..., Any]) -> Callable[..., Any]:
-    """Decorator for a handler (command, callback...) whose messages to an admin are menu/help style and should vanish."""
+    """Decorator for a handler (command, callback...) whose messages to an admin are menu/help style and should vanish.
+    The admin's own command message that triggered it is removed too."""
     @functools.wraps(handler)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        _track_user_message(args)
         token = EPHEMERAL.set(True)
         try: return await handler(*args, **kwargs)
         finally: EPHEMERAL.reset(token)
@@ -66,6 +84,7 @@ def ephemeral_when(is_menu: Callable[[Any], bool]) -> Callable[[Callable[..., An
             try: menu = bool(is_menu(update))
             except Exception: menu = False  # noqa: BLE001 - a classification bug must never block the handler
             token = EPHEMERAL.set(menu) if menu else None
+            if menu: _track_user_message((update, *args))
             try: return await handler(update, *args, **kwargs)
             finally:
                 if token is not None: EPHEMERAL.reset(token)
