@@ -23,6 +23,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import zlib
+import itertools
 from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -2443,6 +2444,7 @@ class AnalystBot:
         self.pool = ExchangePool(ccxt, EXCHANGE_NAMES)   # Binance first, then the fallbacks
         self.exchange = self.pool.primary                  # legacy name: the Binance client
         self.semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+        self.gemini_sem = asyncio.Semaphore(MAX_CONCURRENT * 2)   # Gemini calls wait here, outside the chart pipeline
         self.markets_loaded = False
         self._market_lock = asyncio.Lock()
         self.db: asyncpg.Pool | None = None
@@ -3009,7 +3011,9 @@ REQUEST: {json.dumps(text, ensure_ascii=False)}"""
         except Exception as exc:
             log.warning("Market filter unavailable: %s",exc); return {}
 
-    async def analyze(self, request: Request, frame: pd.DataFrame, detail_mode: str = "standard", live: dict[str,Any] | None = None, lang: str = "bn") -> dict[str, Any]:
+    async def analyze(self, request: Request, frame: pd.DataFrame, detail_mode: str = "standard", live: dict[str,Any] | None = None, lang: str = "bn", ai_in_background: bool = False) -> dict[str, Any]:
+        """With ``ai_in_background`` the result is returned at once with the Python-computed explanation, and the Gemini
+        explanation keeps running as ``result['ai_task']`` (a task resolving to the final text), so a busy Gemini never delays the chart."""
         # CPU-heavy on long ranges: worker thread, and started now so it overlaps the network fetches below.
         quant_task = asyncio.create_task(asyncio.to_thread(quant_snapshot, frame))
         live=live or {}
@@ -3060,12 +3064,9 @@ PUBLIC_FUTURES_AND_RSS_CONTEXT: {json.dumps(context, ensure_ascii=False, separat
 RECENT_OHLCV: {json.dumps(candles[-60:], separators=(',', ':'))}
 Explain whether a breakout/breakdown already happened, is approaching, or is unconfirmed. State both trigger prices, candle-close/volume/body confirmation, false-breakout risk, estimated candle window (never an exact promise), higher-timeframe alignment, funding/OI when available, and summarize only the supplied live headlines. A setup score is not a probability. Never claim certainty.
 Return supports={supports}, resistances={resistances}, trendlines={quant['trendlines']} exactly."""
-        try:
-            data = await self._gemini_json(system_instruction(lang), prompt, REQUEST_SCHEMA)
-            analysis = str(data["analysis_bn"]).strip()
-        except UserInputError:
+        def python_analysis() -> str:
             # The bot remains useful when Gemini is unavailable or quota-limited.
-            analysis = (f"📌 Python fallback analysis\nMarket structure: {quant['structure']}\n"
+            return (f"📌 Python fallback analysis\nMarket structure: {quant['structure']}\n"
                         f"RSI(14): {quant['rsi']:.2f} | MACD: {quant['macd']:.6g}\n"
                         f"EMA20/50/200: {quant['ema20']:.6g} / {quant['ema50']:.6g} / {quant['ema200']:.6g}\n"
                         f"ATR(14): {quant['atr']:.6g} | Volume ratio: {quant['volume_ratio']:.2f}x\n"
@@ -3079,8 +3080,25 @@ Return supports={supports}, resistances={resistances}, trendlines={quant['trendl
         # Deterministic blocks are appended by Python so they never depend on what the model chose to mention.
         sentiment = context.get("sentiment", {}) or {}
         blocks = [mtf_text(mtf, lang), futures_flow_text(context.get("futures_flow", {}), lang), sentiment_text(sentiment.get("fear_greed"), sentiment.get("global"), lang)]
-        analysis += "\n\n" + "\n\n".join(b for b in blocks if b)
-        return {"analysis_bn": analysis, "mtf": mtf, "view_range": view_range, "supports": supports, "resistances": resistances,
+        tail = "\n\n" + "\n\n".join(b for b in blocks if b)
+
+        async def ai_analysis() -> str:
+            try:
+                async with self.gemini_sem:
+                    data = await self._gemini_json(system_instruction(lang), prompt, REQUEST_SCHEMA)
+                analysis = str(data["analysis_bn"]).strip()
+            except UserInputError:
+                analysis = python_analysis()
+            return analysis + tail
+
+        ai_task = None
+        if ai_in_background:
+            analysis = python_analysis() + tail
+            ai_task = asyncio.create_task(ai_analysis())
+        else:
+            analysis = await ai_analysis()
+        extra = {"ai_task": ai_task} if ai_task is not None else {}
+        return {**extra, "analysis_bn": analysis, "mtf": mtf, "view_range": view_range, "supports": supports, "resistances": resistances,
                 "trendlines": quant["trendlines"], "support_zones": quant["supports"],
                 "resistance_zones": quant["resistances"], "quant": quant,
                 "external_context": context, "higher_timeframe": higher, "market_filter": market}
@@ -3393,6 +3411,36 @@ async def edit_analysis_text(chart_message: Any, text: str) -> None:
     remember_analysis_text(chat_id, chart_message.message_id, ids)
 
 
+# Chart message -> (generation, Gemini task) while its AI explanation is still being written.
+ANALYSIS_AI: dict[tuple[int, int], tuple[int, Any]] = {}
+_AI_GENERATION = itertools.count(1)
+
+
+def cancel_pending_ai(chart_message: Any) -> None:
+    """A newer timeframe tap replaces whatever the previous one was still waiting for."""
+    previous = ANALYSIS_AI.pop((chart_message.chat_id, chart_message.message_id), None)
+    if previous is not None: previous[1].cancel()
+
+
+async def finish_ai_text(chart_message: Any, ai_task: Any, fallback_text: str, wrap: Any) -> None:
+    """Wait for the Gemini explanation and swap it into the explanation messages. If the chart was refreshed meanwhile
+    (a newer generation owns it) the stale text is dropped. Never raises: the chart and the Python numbers are already shown."""
+    key = (chart_message.chat_id, chart_message.message_id); generation = next(_AI_GENERATION)
+    ANALYSIS_AI[key] = (generation, ai_task)
+    current = lambda: ANALYSIS_AI.get(key, (None,))[0] == generation
+    try:
+        try: text = await ai_task
+        except asyncio.CancelledError:
+            if not current(): return                                   # replaced by a newer tap
+            raise
+        except Exception: log.exception("AI explanation failed; keeping the Python analysis"); text = fallback_text
+        if not current(): return
+        try: await edit_analysis_text(chart_message, wrap(text))
+        except Exception: log.warning("Could not show the AI explanation", exc_info=True)   # noqa: BLE001
+    finally:
+        if current(): ANALYSIS_AI.pop(key, None)
+
+
 def apply_confirmation_mode(result: dict[str,Any], mode: str) -> None:
     q=result["quant"]; b=q["breakout"]; price=q["last"]
     volume_req,body_req={"aggressive":(1.0,.35),"balanced":(1.25,.50),"conservative":(1.5,.60)}.get(mode,(1.25,.50))
@@ -3483,8 +3531,9 @@ async def run_request(update: Update, request: Request, edit_target: Any = None)
     if editing:
         if edit_key in ANALYSIS_BUSY: return                         # the previous tap on this chart is still loading
         ANALYSIS_BUSY.add(edit_key)
+        cancel_pending_ai(edit_target)                               # its old AI explanation is no longer wanted
     uid = update.effective_user.id if update.effective_user else None
-    status = None; lang = "bn"
+    status = None; lang = "bn"; ai_task = None
     try:
         settings = await BOT.user_settings(uid); lang = lang_of(settings)
         label = f"{request.symbol} • {tf_label(request.timeframe)}" + (f" • {range_label(request.range_days)}" if request.range_days else "")
@@ -3499,15 +3548,18 @@ async def run_request(update: Update, request: Request, edit_target: Any = None)
             fire(message.chat.send_action(ChatAction.TYPING))       # cosmetic: never make the user wait for it
             frame,live = await asyncio.gather(BOT.fetch_candles(request),BOT.fetch_live_price(request.symbol))
             detail_mode=requested_detail_mode(request.transcript,settings["detail_mode"])
-            result = await BOT.analyze(request, frame, detail_mode=detail_mode, live=live, lang=lang)
+            # Gemini can be slow or busy: the chart and the Python numbers are shown first, the AI text follows in the same message.
+            result = await BOT.analyze(request, frame, detail_mode=detail_mode, live=live, lang=lang, ai_in_background=True)
+            ai_task = result.pop("ai_task", None)
             apply_confirmation_mode(result,settings["risk_mode"])
             if detail_mode=="quick" and lang=="bn":
                 result["analysis_bn"]=quick_report(request,result)
+                if ai_task is not None: ai_task.cancel(); ai_task = None       # the quick report is Python-only: no AI call is needed
             async def save_history() -> None:
                 if not (BOT.db and update.effective_user): return
                 await BOT.ensure_user(update)
                 previous=await BOT.db.fetchval("SELECT payload FROM analyses WHERE telegram_id=$1 AND symbol=$2 AND timeframe=$3 ORDER BY created_at DESC LIMIT 1",update.effective_user.id,request.symbol,request.timeframe)
-                if lang=="bn": result["analysis_bn"] += comparison_text(previous,result["quant"])
+                if lang=="bn": result["comparison_bn"] = comparison_text(previous,result["quant"])    # appended to whichever text is shown
                 await BOT.db.execute("INSERT INTO analyses(telegram_id,symbol,timeframe,state,price,payload) VALUES($1,$2,$3,$4,$5,$6::jsonb)",
                     update.effective_user.id,request.symbol,request.timeframe,result["quant"]["breakout"]["state"],float(frame.Close.iloc[-1]),json.dumps(result["quant"]))
             history_task = asyncio.create_task(save_history())       # DB round trips overlap the chart render below
@@ -3535,16 +3587,25 @@ async def run_request(update: Update, request: Request, edit_target: Any = None)
                    f"{tr(lang,'উপরের ট্রিগার','Upper trigger')}: {bo['bullish_trigger']:.8g}\n{tr(lang,'নিচের ট্রিগার','Lower trigger')}: {bo['bearish_trigger']:.8g}\n"
                    f"{tr(lang,'সম্পূর্ণ ব্যাখ্যা নিচের বার্তায় দেওয়া হয়েছে।','Full explanation is in the next message.')}")
         keyboard = analysis_keyboard(request.symbol, request.timeframe)
+        with_comparison = lambda text: text + result.get("comparison_bn", "")
+        pending = tr(lang, "⏳ AI ব্যাখ্যা তৈরি হচ্ছে… নিচে এখনকার হিসাব; ব্যাখ্যা তৈরি হলে এই বার্তাটাই বদলে যাবে।\n\n",
+                     "⏳ The AI explanation is being written. Current numbers are below; this message updates when it is ready.\n\n") if ai_task is not None else ""
+        first_text = pending + with_comparison(result["analysis_bn"])
         if editing:
             if request.note: caption = f"ℹ️ {request.note}\n{caption}"
             try: await edit_target.edit_media(media=InputMediaPhoto(media=image, caption=caption[:1024]), reply_markup=keyboard)
             except BadRequest as exc:
                 if "not modified" not in str(exc).lower(): raise
-            await edit_analysis_text(edit_target, result["analysis_bn"])
+            await edit_analysis_text(edit_target, first_text)
+            chart = edit_target
         else:
             chart = await message.reply_photo(photo=image, caption=caption, reply_markup=keyboard)
-            sent = await send_long(message, result["analysis_bn"])
+            sent = await send_long(message, first_text)
             remember_analysis_text(chart.chat_id, chart.message_id, [m.message_id for m in sent])
+        if ai_task is not None:
+            if editing: ANALYSIS_BUSY.discard(edit_key)              # the chart is ready: the next tap may refresh it right away
+            task, ai_task = ai_task, None                           # ownership moves to finish_ai_text
+            await finish_ai_text(chart, task, result["analysis_bn"], with_comparison)
     except UserInputError as exc:
         await notice(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
     except Exception as exc:
@@ -3552,6 +3613,7 @@ async def run_request(update: Update, request: Request, edit_target: Any = None)
         await notify_admins_error(update.get_bot(), f"Analysis failed {request.symbol} {request.timeframe}", exc)
         await notice(tr(lang,"❌ অপ্রত্যাশিত ত্রুটি হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।","❌ Unexpected error. Please try again shortly."))
     finally:
+        if ai_task is not None and not ai_task.done(): ai_task.cancel()   # we failed before the AI text was needed
         if editing: ANALYSIS_BUSY.discard(edit_key)
         if status is not None:
             try:

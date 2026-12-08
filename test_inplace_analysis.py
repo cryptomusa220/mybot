@@ -31,7 +31,8 @@ class FakeMessage:
 
     async def reply_text(self, text, **kw):
         self.sent.append(text)
-        return SimpleNamespace(message_id=500 + len(self.sent), chat_id=self.chat_id)
+        async def delete(): return True
+        return SimpleNamespace(message_id=500 + len(self.sent), chat_id=self.chat_id, delete=delete)
 
 
 def setup_function(_): botmod.ANALYSIS_TEXT_MSGS.clear()
@@ -133,3 +134,99 @@ def test_run_request_edits_the_chart_message_in_place(monkeypatch):
     assert len(chart.media) == 1 and isinstance(chart.media[0][0], InputMediaPhoto) and "1H" in chart.media[0][0].caption
     assert chart.media[0][1].inline_keyboard[0][0].callback_data == "an|BTC|1h"    # buttons are refreshed for the new timeframe
     assert tg.edits == [(201, "নতুন ব্যাখ্যা")] and not botmod.ANALYSIS_BUSY
+
+
+def _fake_env(monkeypatch, ai_text, ai_delay=0.05, fail=False):
+    """A BOT whose analyze() returns at once with Python text and a slow 'Gemini' task."""
+    import pandas as pd
+    frame = pd.DataFrame({"Close": [1.0, 2.0]}, index=pd.to_datetime(["2026-12-08 04:00", "2026-12-08 08:00"], utc=True))
+    calls = {"background": None}
+
+    async def analyze(*a, **k):
+        calls["background"] = k.get("ai_in_background")
+        async def ai():
+            await asyncio.sleep(ai_delay)
+            if fail: raise RuntimeError("gemini down")
+            return ai_text
+        result = {"analysis_bn": "পাইথন হিসাব", "quant": {"breakout": {"state": "INSIDE_RANGE", "bullish_trigger": 3.0, "bearish_trigger": 1.0}, "live_price": 2.5}}
+        if k.get("ai_in_background"): result["ai_task"] = asyncio.get_running_loop().create_task(ai())
+        return result
+
+    async def fetch_candles(request): return frame
+    async def fetch_live_price(symbol): return {"source": "binance"}
+    async def chart_async(*a, **k): return b"png"
+    async def user_settings(uid): return {"detail_mode": "standard", "risk_mode": "balanced", "language": "bn", "chart_theme": None}
+    class Cache:
+        def set(self, *a, **k): pass
+    monkeypatch.setattr(botmod, "BOT", SimpleNamespace(user_settings=user_settings, fetch_candles=fetch_candles, fetch_live_price=fetch_live_price,
+                        analyze=analyze, chart_async=chart_async, cache=Cache(), semaphore=asyncio.Semaphore(1), db=None))
+    monkeypatch.setattr(botmod, "make_pine_script", lambda *a, **k: "pine")
+    monkeypatch.setattr(botmod, "apply_confirmation_mode", lambda *a, **k: None)
+    monkeypatch.setattr(botmod, "lang_of", lambda s: "bn")
+    return calls
+
+
+class Chart2(FakeMessage):
+    def __init__(self, tg):
+        super().__init__(tg); self.photos = []; self.media = []
+        self.chat = SimpleNamespace(send_action=lambda *a, **k: asyncio.sleep(0))
+    async def edit_media(self, media, reply_markup=None): self.media.append(media)
+    async def reply_photo(self, **kw):
+        self.photos.append(kw); return Chart2Photo(self._bot)
+
+
+class Chart2Photo(FakeMessage):
+    def __init__(self, tg): super().__init__(tg, message_id=900)
+
+
+def _update(chart, tg): return SimpleNamespace(effective_message=chart, effective_user=SimpleNamespace(id=1), get_bot=lambda: tg)
+
+
+def test_new_request_shows_chart_and_python_text_first_then_swaps_in_the_ai_text(monkeypatch):
+    calls = _fake_env(monkeypatch, "Gemini ব্যাখ্যা")
+    tg = FakeBot(); msg = Chart2(tg)
+    sent_first = []
+    async def body():
+        # observe what the user sees before Gemini finishes
+        task = asyncio.create_task(botmod.run_request(_update(msg, tg), botmod.Request("BTC/USDT", "4h")))
+        await asyncio.sleep(0.02)
+        sent_first.extend(msg.sent); assert not task.done()            # chart + text already out while Gemini is still working
+        await task
+    run(body())
+    assert calls["background"] is True
+    assert len(msg.photos) == 1 and "AI ব্যাখ্যা তৈরি হচ্ছে" in sent_first[1] and "পাইথন হিসাব" in sent_first[1]
+    assert len(msg.sent) == 2                                             # status line + ONE explanation message, which was then edited
+    assert tg.edits and tg.edits[-1][1] == "Gemini ব্যাখ্যা" and "⏳" not in tg.edits[-1][1]
+    assert not botmod.ANALYSIS_AI
+
+
+def test_gemini_failure_keeps_the_python_text_and_drops_the_pending_note(monkeypatch):
+    _fake_env(monkeypatch, "x", fail=True)
+    tg = FakeBot(); msg = Chart2(tg)
+    run(botmod.run_request(_update(msg, tg), botmod.Request("BTC/USDT", "4h")))
+    assert tg.edits[-1][1] == "পাইথন হিসাব"
+
+
+class Chart(FakeMessage):
+    def __init__(self):
+        super().__init__(None); self.media = []; self.photos = 0
+    async def edit_media(self, media, reply_markup=None): self.media.append(media)
+    async def reply_photo(self, **kw): self.photos += 1
+
+
+def test_a_newer_tap_discards_the_stale_ai_text(monkeypatch):
+    _fake_env(monkeypatch, "পুরনো ৪H ব্যাখ্যা", ai_delay=0.2)
+    tg = FakeBot(); chart = Chart(); chart._bot = tg
+    chart.chat = SimpleNamespace(send_action=lambda *a, **k: asyncio.sleep(0))
+    botmod.remember_analysis_text(7, 100, [201])
+    async def body():
+        first = asyncio.create_task(botmod.run_request(_update(chart, tg), botmod.Request("BTC/USDT", "4h"), edit_target=chart))
+        await asyncio.sleep(0.05)                                          # first tap: chart refreshed, AI text still pending
+        assert (7, 100) in botmod.ANALYSIS_AI and not botmod.ANALYSIS_BUSY
+        _fake_env(monkeypatch, "নতুন 1H ব্যাখ্যা", ai_delay=0.05)
+        await botmod.run_request(_update(chart, tg), botmod.Request("BTC/USDT", "1h"), edit_target=chart)
+        await first
+    run(body())
+    texts = [t for _, t in tg.edits]
+    assert "নতুন 1H ব্যাখ্যা" in texts and "পুরনো ৪H ব্যাখ্যা" not in texts
+    assert not botmod.ANALYSIS_AI
