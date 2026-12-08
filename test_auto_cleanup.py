@@ -196,7 +196,8 @@ def test_real_dispatch_deletes_a_menu_after_the_ttl_and_keeps_a_report(monkeypat
             sent = {(d["chat_id"], d["text"]) for e, d in fake.calls if e == "sendMessage"}
             assert sent == {("42", "guide page"), ("42", "analysis report"), ("77", "guide page")}
             deleted = [d for e, d in fake.calls if e == "deleteMessage"]
-            assert deleted == [{"chat_id": "42", "message_id": "101"}]       # only the admin's guide page; report and user menu stay
+            # the admin's guide page (101) and the admin's own /guide command (1); the report, its command and the other user's menu stay
+            assert sorted(d["message_id"] for d in deleted) == ["1", "101"] and {d["chat_id"] for d in deleted} == {"42"}
         finally:
             await app.shutdown()
     run(body())
