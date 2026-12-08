@@ -8,6 +8,7 @@ import bot.py (no circular import) and can be unit-tested on their own.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import logging
 import re
@@ -18,7 +19,7 @@ from typing import Any, Awaitable, Callable
 
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
-from auto_cleanup import CLEANER
+from auto_cleanup import CLEANER, persistent
 
 log = logging.getLogger("crypto_analyst.hub")
 
@@ -394,7 +395,7 @@ class HubRuntime:
                             reply_markup: Any = None, auto_delete: bool = True) -> None:
         """DM every admin (HTML text). ``key`` throttles repeats of the same kind of alert.
 
-        The notice is deleted again after NOTICE_TTL_HOURS (see auto_cleanup); ``auto_delete=False`` keeps it."""
+        The notice is deleted again after ADMIN_MESSAGE_TTL_SECONDS (see auto_cleanup); ``auto_delete=False`` keeps it."""
         if self.bot is None or not self.admin_ids: return
         now = time.time()
         if key:
@@ -405,7 +406,8 @@ class HubRuntime:
             reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("Open Gemini API settings", callback_data="hub|gem")]])
         for admin_id in self.admin_ids:
             try:
-                sent = await self.bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+                with contextlib.nullcontext() if auto_delete else persistent():
+                    sent = await self.bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
                 if auto_delete: await CLEANER.track_message(sent)
             except Exception as exc:  # noqa: BLE001 - one blocked admin must not stop the rest
                 log.warning("Hub notice to admin %s failed: %s", admin_id, exc)
