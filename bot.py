@@ -121,6 +121,7 @@ from pro_quant import (_f, add_indicators, imbalances, liquidity, patterns, posi
 import hub_cards  # noqa: E402
 import hub_ui  # noqa: E402  Channel Hub: the /channel menu and its automatic channel posts (hub_*.py)
 from hub_core import HUB  # noqa: E402
+from auto_cleanup import CLEANER, cleanup_job  # noqa: E402  auto-delete of admin notices after NOTICE_TTL_HOURS
 
 load_dotenv()
 logging.basicConfig(
@@ -4810,7 +4811,7 @@ async def notify_admins_error(bot: Any, title: str, exc: BaseException) -> None:
         if not ERROR_THROTTLE.should_send(signature): return
         text = f"🚨 {title}\n{type(exc).__name__}: {exc}\n{signature}"[:3500]
         for admin_id in ADMIN_IDS:
-            try: await bot.send_message(admin_id, text)
+            try: await CLEANER.track_message(await bot.send_message(admin_id, text))   # removed again after NOTICE_TTL_HOURS
             except Exception: log.warning("Could not send error report to admin %s", admin_id)
     except Exception:  # noqa: BLE001 - reporting must never raise
         log.exception("Error reporting failed")
@@ -6321,6 +6322,7 @@ async def post_init(application: Application) -> None:
         jq.run_repeating(guarded_job(portfolio_refresh_job), interval=PF_REFRESH_SECONDS, first=PF_REFRESH_SECONDS, name="portfolio-refresh")
         jq.run_repeating(guarded_job(retention_job), interval=21600, first=300, name="analyses-retention")
         jq.run_repeating(guarded_job(db_keepalive_job), interval=45, first=10, name="db-keepalive")
+        jq.run_repeating(guarded_job(cleanup_job), interval=300, first=120, name="notice-cleanup")
         hub_ui.register_jobs(jq, guarded_job)
         application.bot_data["lag_probe"] = asyncio.create_task(loop_lag_probe(STATS))
 
@@ -6360,6 +6362,7 @@ def main() -> None:
                   make_card=hub_cards.make_price_card, fetch_logo=fetch_coin_logo, env_gemini_key=GEMINI_KEY,
                   primary_model=os.getenv("HUB_GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
                   fallback_model=os.getenv("HUB_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip())
+    CLEANER.configure(get_db=lambda: BOT.db if BOT else None)
     if SENTRY_DSN:
         try:
             import sentry_sdk

@@ -18,6 +18,8 @@ from typing import Any, Awaitable, Callable
 
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
+from auto_cleanup import CLEANER
+
 log = logging.getLogger("crypto_analyst.hub")
 
 BD_TZ = timezone(timedelta(hours=6))      # Bangladesh has no DST
@@ -389,8 +391,10 @@ class HubRuntime:
         self.last_error[feature] = (message[:200], time.time())
 
     async def notify_admins(self, text: str, *, key: str | None = None, every: float = 3600.0, gemini_button: bool = False,
-                            reply_markup: Any = None) -> None:
-        """DM every admin (HTML text). ``key`` throttles repeats of the same kind of alert."""
+                            reply_markup: Any = None, auto_delete: bool = True) -> None:
+        """DM every admin (HTML text). ``key`` throttles repeats of the same kind of alert.
+
+        The notice is deleted again after NOTICE_TTL_HOURS (see auto_cleanup); ``auto_delete=False`` keeps it."""
         if self.bot is None or not self.admin_ids: return
         now = time.time()
         if key:
@@ -400,7 +404,9 @@ class HubRuntime:
             from telegram import InlineKeyboardButton, InlineKeyboardMarkup
             reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("Open Gemini API settings", callback_data="hub|gem")]])
         for admin_id in self.admin_ids:
-            try: await self.bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+            try:
+                sent = await self.bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
+                if auto_delete: await CLEANER.track_message(sent)
             except Exception as exc:  # noqa: BLE001 - one blocked admin must not stop the rest
                 log.warning("Hub notice to admin %s failed: %s", admin_id, exc)
 
@@ -427,7 +433,7 @@ class HubRuntime:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         title = esc(await store.get("channel_title") or await store.get("channel_username") or "channel")
         await self.notify_admins(f"<b>Channel connection lost</b>\n{title}: the bot can no longer post ({esc(reason[:120])}).\nRestore the bot's admin rights (Post Messages) and tap Verify. Posting is paused until then.",
-                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Verify channel", callback_data="hub|verify")]]))
+                                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Verify channel", callback_data="hub|verify")]]), auto_delete=False)
 
     async def footer(self) -> Footer:
         store = await self.ensure_store()
