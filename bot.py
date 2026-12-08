@@ -107,6 +107,7 @@ try:
     from telegram import BotCommand, BotCommandScopeChat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, MenuButtonCommands, Message, Update
     from telegram.constants import ChatAction, ParseMode
     from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+    from telegram.request import HTTPXRequest
     from telegram.ext import (Application, ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes,
                               ConversationHandler, MessageHandler, filters)
 except Exception as _import_exc:  # noqa: BLE001 - report, then fail loudly so Railway shows the real error
@@ -121,7 +122,7 @@ from pro_quant import (_f, add_indicators, imbalances, liquidity, patterns, posi
 import hub_cards  # noqa: E402
 import hub_ui  # noqa: E402  Channel Hub: the /channel menu and its automatic channel posts (hub_*.py)
 from hub_core import HUB  # noqa: E402
-from auto_cleanup import CLEANER, cleanup_job  # noqa: E402  auto-delete of admin notices after NOTICE_TTL_HOURS
+from auto_cleanup import CLEANER, cleanup_job, ephemeral, ephemeral_when, make_bot_class  # noqa: E402  auto-delete of admin menus/notices
 
 load_dotenv()
 logging.basicConfig(
@@ -3805,6 +3806,17 @@ async def admin_show(q: Any, text: str, kb: Any, html_mode: bool = False) -> Non
         if "not modified" not in str(exc).lower(): raise
 
 
+MENU_CALLBACKS = {"guidehome", "settings", "myplan", "subscriptions", "adminhome"}
+MENU_CALLBACK_PREFIXES = {"guide", "gitem", "set", "sub"}
+
+
+def is_menu_callback(update: Any) -> bool:
+    """Buttons that only open a menu, guide page, settings page or the admin panel (their messages to an admin vanish)."""
+    query = getattr(update, "callback_query", None)
+    data = (getattr(query, "data", None) or "") if query else ""
+    return data in MENU_CALLBACKS or data.split("|")[0] in MENU_CALLBACK_PREFIXES or data.startswith("adm")
+
+
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     assert BOT is not None
     q=update.callback_query; await q.answer(); data=q.data or ""
@@ -4811,7 +4823,7 @@ async def notify_admins_error(bot: Any, title: str, exc: BaseException) -> None:
         if not ERROR_THROTTLE.should_send(signature): return
         text = f"🚨 {title}\n{type(exc).__name__}: {exc}\n{signature}"[:3500]
         for admin_id in ADMIN_IDS:
-            try: await CLEANER.track_message(await bot.send_message(admin_id, text))   # removed again after NOTICE_TTL_HOURS
+            try: await CLEANER.track_message(await bot.send_message(admin_id, text))   # removed again after ADMIN_MESSAGE_TTL_SECONDS
             except Exception: log.warning("Could not send error report to admin %s", admin_id)
     except Exception:  # noqa: BLE001 - reporting must never raise
         log.exception("Error reporting failed")
@@ -6322,7 +6334,7 @@ async def post_init(application: Application) -> None:
         jq.run_repeating(guarded_job(portfolio_refresh_job), interval=PF_REFRESH_SECONDS, first=PF_REFRESH_SECONDS, name="portfolio-refresh")
         jq.run_repeating(guarded_job(retention_job), interval=21600, first=300, name="analyses-retention")
         jq.run_repeating(guarded_job(db_keepalive_job), interval=45, first=10, name="db-keepalive")
-        jq.run_repeating(guarded_job(cleanup_job), interval=300, first=120, name="notice-cleanup")
+        jq.run_repeating(guarded_job(cleanup_job), interval=60, first=30, name="admin-message-cleanup")
         hub_ui.register_jobs(jq, guarded_job)
         application.bot_data["lag_probe"] = asyncio.create_task(loop_lag_probe(STATS))
 
@@ -6362,7 +6374,7 @@ def main() -> None:
                   make_card=hub_cards.make_price_card, fetch_logo=fetch_coin_logo, env_gemini_key=GEMINI_KEY,
                   primary_model=os.getenv("HUB_GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
                   fallback_model=os.getenv("HUB_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite").strip())
-    CLEANER.configure(get_db=lambda: BOT.db if BOT else None)
+    CLEANER.configure(get_db=lambda: BOT.db if BOT else None, admin_ids=ADMIN_IDS)
     if SENTRY_DSN:
         try:
             import sentry_sdk
@@ -6370,13 +6382,16 @@ def main() -> None:
             log.info("Sentry enabled")
         except ImportError:
             log.warning("SENTRY_DSN is set but sentry-sdk is not installed; add sentry-sdk to requirements.txt to use it")
-    app = (ApplicationBuilder().token(TOKEN).concurrent_updates(MAX_CONCURRENT * 2)
-           .connect_timeout(20).read_timeout(60).write_timeout(60).post_init(post_init).post_shutdown(post_shutdown).build())
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("guide", guide_command))
-    app.add_handler(CommandHandler("subscribe", subscribe_command))
-    app.add_handler(CommandHandler("settings", protected(settings_command)))
+    # Same connection settings as before; only the Bot class differs (it schedules the deletion of admin menu messages).
+    bot = make_bot_class()(token=TOKEN, request=HTTPXRequest(connection_pool_size=256, connect_timeout=20, read_timeout=60, write_timeout=60),
+                           get_updates_request=HTTPXRequest(connection_pool_size=1))
+    app = (ApplicationBuilder().bot(bot).concurrent_updates(MAX_CONCURRENT * 2)
+           .post_init(post_init).post_shutdown(post_shutdown).build())
+    app.add_handler(CommandHandler("start", ephemeral(start)))
+    app.add_handler(CommandHandler("help", ephemeral(help_command)))
+    app.add_handler(CommandHandler("guide", ephemeral(guide_command)))
+    app.add_handler(CommandHandler("subscribe", ephemeral(subscribe_command)))
+    app.add_handler(CommandHandler("settings", protected(ephemeral(settings_command))))
     app.add_handler(CommandHandler("history", protected(history_command)))
     app.add_handler(CommandHandler("risk", protected(risk_command)))
     app.add_handler(CommandHandler("backtest", protected(backtest_command)))
@@ -6408,8 +6423,10 @@ def main() -> None:
     app.add_handler(CommandHandler("watchlist", protected(watchlist_command)))
     app.add_handler(CommandHandler("watchlist_remove", protected(watchlist_remove_command)))
     app.add_handler(CommandHandler("watchlist_clear", protected(watchlist_clear_command)))
-    app.add_handler(CommandHandler("admin", admin_command))
-    for hub_handler, hub_group in hub_ui.handlers(): app.add_handler(hub_handler, hub_group)
+    app.add_handler(CommandHandler("admin", ephemeral(admin_command)))
+    for hub_handler, hub_group in hub_ui.handlers():   # the /channel menus are admin-only: their messages vanish like the other menus
+        hub_handler.callback = ephemeral(hub_handler.callback)
+        app.add_handler(hub_handler, hub_group)
     app.add_handler(CommandHandler("user", user_search_command))
     app.add_handler(CommandHandler("stats", admin_stats_command))
     app.add_handler(CommandHandler("approve", approve_command))
@@ -6425,7 +6442,7 @@ def main() -> None:
     app.add_handler(CommandHandler("portfolio_remove", protected(portfolio_remove_command)))
     app.add_handler(CommandHandler("scorecard", protected(scorecard_command)))
     app.add_handler(CommandHandler("market", protected(market_summary_command)))
-    app.add_handler(CallbackQueryHandler(STATS.timed("handler:button",callback_handler)))
+    app.add_handler(CallbackQueryHandler(STATS.timed("handler:button",ephemeral_when(is_menu_callback)(callback_handler))))
     app.add_handler(MessageHandler(filters.VOICE, protected(voice_handler)))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, protected(text_handler)))
     app.add_error_handler(error_handler)

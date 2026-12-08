@@ -18,7 +18,7 @@ TradingView-style chart plus a written report. This is analysis software, **not 
 | `bot.py` | Telegram handlers, NLU, exchange pool, database, charts, jobs, `main()` |
 | `pro_quant.py` | Indicators, market structure, liquidity, imbalances, volume profile, position size |
 | `pro_features.py` | TTL cache, retest state, explainable score, data quality, event fingerprint |
-| `auto_cleanup.py` | Auto-delete of admin notices: records each notice in PostgreSQL and removes it after `NOTICE_TTL_HOURS` |
+| `auto_cleanup.py` | Auto-delete of admin-chat menus and notices after `ADMIN_MESSAGE_TTL_SECONDS` (timer plus a PostgreSQL-backed sweep that survives restarts) |
 | `perf_stats.py` | Latency recorder (handlers, Gemini) and event-loop lag probe behind the admin `/health` command |
 | `hub_core.py`, `hub_news.py`, `hub_market.py`, `hub_ui.py` | Channel Hub (see below): storage, Gemini key manager, news, price/event/digest/heatmap posts, the `/channel` menu |
 | `test_*.py` | pytest suite |
@@ -71,7 +71,7 @@ Required: `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`. Without `DATABASE_URL` alerts,
 | `TRIAL_DAYS` / `REFERRAL_BONUS_DAYS` | 3 / 3 | `0` switches the feature off |
 | `DAILY_REPORT_HOUR` | 9 | Asia/Dhaka hour of the daily report |
 | `PORTFOLIO_REFRESH_SECONDS` / `PORTFOLIO_LIVE_MINUTES` | 30 / 30 | Live portfolio screen |
-| `NOTICE_TTL_HOURS` | 3 | System notices sent to admins (Gemini quota/key alerts, error reports, channel permission notices) are deleted automatically after this many hours; `0` keeps them. A check runs every 5 minutes and pending deletions survive restarts |
+| `ADMIN_MESSAGE_TTL_SECONDS` | 10 | In an admin's private chat with the bot, menu/guide/help/settings pages and system notices (Gemini quota/key alerts, error reports, channel permission notices) delete themselves after this many seconds; a menu edited in place by button taps restarts the timer; `0` keeps everything. Channels, other users' chats, analysis charts/reports, price alerts, portfolio and payment messages are never touched |
 | `SENTRY_DSN` | — | Optional; also `pip install sentry-sdk` |
 | `LOG_LEVEL` | `INFO` | Logging level |
 
