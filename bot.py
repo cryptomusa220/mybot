@@ -26,6 +26,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 import browser as br
 import gemini
 import store
+import imap_otp
 import userdata as pf
 from agent import SignupJob, domain_of
 
@@ -33,7 +34,7 @@ load_dotenv(store.BASE_DIR / ".env")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.getenv("ALLOWED_USER_IDS", "")) if x.strip().isdigit()}
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-VERSION = "3.5"
+VERSION = "3.9"
 PROXY_CHECK_EVERY = 3600   # seconds between automatic proxy health checks
 PROXY_COOLDOWN_SECONDS = int(os.getenv("PROXY_COOLDOWN_SECONDS", str(6 * 3600)) or 6 * 3600)
 DEAD_STRIKES = 2   # consecutive multi-retry failed rounds before deleting a proxy as dead
@@ -119,9 +120,10 @@ def kb_main():
         [B(f"⚡ Auto Saved Details: {'On' if auto_d else 'Off'}", callback_data="auto_details:toggle")],
         [B(f"🛡 Verify: {vm_label}", callback_data="verify:menu"), B("🌐 Proxy / IP", callback_data="proxy:menu")],
         [B("🔑 Gemini API Key", callback_data="key:menu"), B("🤖 Models", callback_data="model:menu")],
+        [B("📬 Auto Gmail OTP", callback_data="gmailotp:menu"), B("📧 Backup Emails", callback_data="email:menu")],
         [B("📚 Recipes", callback_data="rec:menu"), B("📝 Site Guides", callback_data="guide:menu")],
-        [B("📧 Backup Emails", callback_data="email:menu"), B("📁 Saved Accounts", callback_data="acc:menu")],
-        [B("📊 Status", callback_data="status"), B("❓ Help", callback_data="help")],
+        [B("📁 Saved Accounts", callback_data="acc:menu"), B("📊 Status", callback_data="status")],
+        [B("❓ Help", callback_data="help")],
     ])
 
 
@@ -275,6 +277,7 @@ def status_text() -> str:
         f"🪪 ID Photos: {sum(1 for x in store.list_id_photos(s) if store.id_photo_cooldown_remaining(x, s) == 0)}/{len(store.list_id_photos(s))} ready (5d cooldown) | "
         f"💳 Cards: {sum(1 for c in store.list_cards(s) if store.card_cooldown_remaining(c, s) == 0)}/{len(store.list_cards(s))} ready (10d cooldown)\n"
         f"📧 Backup Emails: {store.email_stats()['unused']} ready / {store.email_stats()['total']} total\n"
+        f"📬 Auto Gmail OTP: {'✅ On (' + esc(s['gmail_address']) + ')' if (s.get('gmail_address') and s.get('gmail_app_password') and s.get('gmail_auto_otp', True)) else ('⏸ Off' if s.get('gmail_address') else '❌ Not set')}\n"
         f"📚 Recipes: {len(store.list_recipes())} saved, {'enabled' if s['use_recipes'] else 'disabled'}\n"
         f"🖥 Browser: {'Headless (hidden)' if HEADLESS else 'Visible window'}\n"
         f"⚡ Auto saved details: {'✅ On (email only → instant start)' if s.get('auto_saved_details') else '⛔ Off (manual)'}\n"
@@ -697,8 +700,9 @@ async def show_proxy_menu(update, context, edit=False, page: int | None = None):
     rows.append([B("➕ Add Proxies", callback_data="proxy:add"),
                  B("🧪 Test All", callback_data="proxy:testall")])
     rows.append([B("🔁 Auto Switch: " + ("On" if s.get("auto_switch") else "Off"), callback_data="proxy:auto"),
-                 B("🏠 Disable Proxy", callback_data="proxy:off")])
-    rows.append([B("🔎 Check Current IP", callback_data="proxy:ip")])
+                 B("🔒 Block Direct IP: " + ("On" if s.get("require_proxy", False) else "Off"), callback_data="proxy:req")])
+    rows.append([B("🏠 Disable Proxy", callback_data="proxy:off"),
+                 B("🔎 Check Current IP", callback_data="proxy:ip")])
     rows.append([B("◀️ Main Menu", callback_data="menu")])
     await reply(update, "\n".join(lines), M(rows), edit)
 
@@ -804,6 +808,11 @@ async def pick_working_proxy(pw, progress):
     active = store.active_proxy_string()
     auto = s.get("auto_switch")
     if not proxies or (not active and not auto):
+        if s.get("require_proxy", False):
+            raise RuntimeError(
+                "No proxy is active (Block Direct IP is On). Select a proxy or turn on Auto Switch in 🌐 Proxy / IP — "
+                "blocked direct Wi-Fi/mobile connection to protect your IP."
+            )
         return None, None, None, []
 
     now = time.time()
@@ -1073,6 +1082,89 @@ async def handle_guide_text(update, context, text):
     context.user_data["await"] = None
     await show_guide_menu(update, context, edit=False)
     await reply(update, f"✅ Guide saved for <b>{esc(domain)}</b>.", kind="temp")
+
+
+# ---------------------------------------------------------------- auto Gmail OTP menu
+
+GMAIL_OTP_SET_PROMPT = (
+    "📬 <b>Connect Gmail for Auto OTP</b>\n"
+    "Send your <b>Gmail address</b> and <b>16-character App Password</b> on 2 lines:\n\n"
+    "<code>mygmail@gmail.com\nabcd efgh ijkl mnop</code>\n\n"
+    "<b>How to get an App Password (1 minute):</b>\n"
+    "1. Open <code>myaccount.google.com/security</code> and turn on <b>2-Step Verification</b>.\n"
+    "2. Open <code>myaccount.google.com/apppasswords</code>, create a new app name (e.g. Bot), and copy the 16-letter password.\n"
+    "<i>Your message is deleted immediately after saving.</i>"
+)
+
+
+async def show_gmail_otp_menu(update, context, edit=True):
+    s = store.load()
+    addr = (s.get("gmail_address") or "").strip()
+    has_pwd = bool((s.get("gmail_app_password") or "").strip())
+    enabled = bool(s.get("gmail_auto_otp", True))
+    configured = bool(addr and has_pwd)
+    lines = [
+        "📬 <b>Auto Gmail OTP Reader</b>",
+        f"Gmail: <code>{esc(addr) if addr else 'Not set'}</code>",
+        f"App Password: <b>{'✅ Saved' if has_pwd else '❌ Not set'}</b>",
+        f"Auto-read codes: <b>{'✅ On' if (configured and enabled) else ('⏸ Off' if configured else '❌ Not configured')}</b>",
+        "",
+        "<i>When a site sends a verification code, the bot searches this Gmail inbox automatically for up to 45s and enters the 6-digit code for you (falls back to asking you in Telegram if not found).</i>",
+    ]
+    rows = [
+        [B("✏️ Change Gmail / App Password" if configured else "➕ Connect Gmail (App Password)", callback_data="gmailotp:set")]
+    ]
+    if configured:
+        rows.append([
+            B(f"🔄 Auto OTP: {'On' if enabled else 'Off'}", callback_data="gmailotp:toggle"),
+            B("🧪 Test Login", callback_data="gmailotp:test"),
+        ])
+        rows.append([B("🗑 Remove Gmail", callback_data="gmailotp:del")])
+    rows.append([B("◀️ Main Menu", callback_data="menu")])
+    await reply(update, "\n".join(lines), M(rows), edit=edit)
+
+
+async def handle_gmail_otp_text(update, context, text: str):
+    try:
+        await update.message.delete()
+    except BadRequest:
+        pass
+    lines = [x.strip() for x in text.strip().splitlines() if x.strip()]
+    addr, pwd = "", ""
+    if len(lines) >= 2:
+        addr, pwd = lines[0], lines[1]
+    elif "|" in text:
+        parts = [x.strip() for x in text.split("|", 1)]
+        addr, pwd = parts[0], parts[1]
+    else:
+        parts = text.strip().split(None, 1)
+        if len(parts) == 2:
+            addr, pwd = parts[0], parts[1]
+    addr = re.sub(r"^(gmail|email)\s*[:：]\s*", "", addr, flags=re.I).strip()
+    pwd = re.sub(r"^(app\s*password|password|pass)\s*[:：]\s*", "", pwd, flags=re.I).strip()
+    if not EMAIL_RE.match(addr) or len(re.sub(r"\s+", "", pwd)) < 8:
+        await reply(
+            update,
+            "❌ Please send a valid Gmail address and 16-character App Password on 2 lines.\n\n" + GMAIL_OTP_SET_PROMPT,
+            M([[B("◀️ Back", callback_data="gmailotp:menu")]]),
+            kind="prompt",
+        )
+        return
+    await reply(update, "🧪 Testing Gmail IMAP connection…", kind="temp")
+    ok, msg = await imap_otp.test_connection(addr, pwd)
+    if not ok:
+        await reply(
+            update,
+            f"❌ {esc(msg)}\n\nMake sure 2-Step Verification is on and you used a Google <b>App Password</b> (not your normal Gmail password).",
+            M([[B("🔄 Try Again", callback_data="gmailotp:set")], [B("◀️ Back", callback_data="gmailotp:menu")]]),
+        )
+        return
+    context.user_data["await"] = None
+    store.set("gmail_address", addr)
+    store.set("gmail_app_password", re.sub(r"\s+", "", pwd))
+    store.set("gmail_auto_otp", True)
+    await reply(update, f"✅ {esc(msg)} Auto Gmail OTP is now ON.", kind="temp")
+    await show_gmail_otp_menu(update, context, edit=False)
 
 
 # ---------------------------------------------------------------- backup emails menu
@@ -1753,18 +1845,37 @@ async def run_job(app: Application, job: dict, su: dict):
         except Exception:  # noqa: BLE001 - progress is best effort
             log.exception("progress edit failed")
 
+    job_started_at = time.time()
+
     async def ask(question: str, secret: bool) -> str:
+        q_str = str(question or "").strip()
+        q_low = q_str.lower()
+        is_code_ask = any(w in q_low for w in ("code", "otp", "verification"))
+        if is_code_ask:
+            s_otp = store.load()
+            g_addr = (s_otp.get("gmail_address") or "").strip()
+            g_pwd = (s_otp.get("gmail_app_password") or "").strip()
+            if g_addr and g_pwd and s_otp.get("gmail_auto_otp", True):
+                await progress(f"📬 Checking Gmail for code sent to {su['email']} (up to 45s)…")
+                auto_code = await imap_otp.fetch_otp_code(
+                    g_addr, g_pwd, su["email"], since_ts=job_started_at, timeout_seconds=45
+                )
+                if auto_code:
+                    await progress(f"✅ Auto-fetched code from Gmail ({auto_code}) — continuing…")
+                    return auto_code
+                await progress("⚠️ Code not found in Gmail within 45s — asking in Telegram.")
+
         fut = asyncio.get_running_loop().create_future()
         job["future"], job["secret"] = fut, secret
         note = "\n<i>Your reply will be deleted after it is received.</i>" if secret else ""
-        q_low = str(question or "").lower()
-        is_code_ask = any(w in q_low for w in ("code", "otp", "verification", "email", "link"))
-        em_hdr = (
-            f"📧 <b>Email:</b> <code>{esc(su['email'])}</code>\n"
-            f"📩 এই ইমেইলে কোড গেছে — কোডটি দিন:\n\n"
-            if is_code_ask else f"📧 <code>{esc(su['email'])}</code>\n"
-        )
-        m = await bot.send_message(chat_id, f"{em_hdr}❓ {esc(question)}{note}", parse_mode=ParseMode.HTML,
+        if is_code_ask and su["email"].lower() not in q_low:
+            prompt_text = (
+                f"❓ Please enter the 6-digit code sent to {esc(su['email'])}\n"
+                f"Example: 482913{note}"
+            )
+        else:
+            prompt_text = f"❓ {esc(q_str)}{note}"
+        m = await bot.send_message(chat_id, prompt_text, parse_mode=ParseMode.HTML,
                                    reply_markup=kb_job())
         job.setdefault("ask_ids", []).append(m.message_id)
         try:
@@ -2014,6 +2125,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "proxy:auto":
         store.set("auto_switch", not store.get("auto_switch"))
         await show_proxy_menu(update, context, edit=True)
+    elif data == "proxy:req":
+        store.set("require_proxy", not store.get("require_proxy"))
+        await show_proxy_menu(update, context, edit=True)
     elif data == "proxy:deldead":
         n = store.remove_proxies(store.get("dead_proxies") or [])
         try:
@@ -2021,6 +2135,30 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             delete_later(q.message)
         except BadRequest:
             pass
+    elif data == "gmailotp:menu":
+        ud["await"] = None
+        await show_gmail_otp_menu(update, context, edit=True)
+    elif data == "gmailotp:set":
+        ud["await"] = "gmailotp_set"
+        await reply(
+            update,
+            GMAIL_OTP_SET_PROMPT,
+            M([[B("◀️ Back", callback_data="gmailotp:menu")]]),
+            kind="prompt",
+        )
+    elif data == "gmailotp:toggle":
+        store.set("gmail_auto_otp", not store.get("gmail_auto_otp"))
+        await show_gmail_otp_menu(update, context, edit=True)
+    elif data == "gmailotp:test":
+        s_otp = store.load()
+        await reply(update, "🧪 Testing Gmail IMAP connection…", kind="temp")
+        ok, msg = await imap_otp.test_connection(s_otp.get("gmail_address", ""), s_otp.get("gmail_app_password", ""))
+        await reply(update, ("✅ " if ok else "❌ ") + esc(msg), kind="info")
+    elif data == "gmailotp:del":
+        store.set("gmail_address", "")
+        store.set("gmail_app_password", "")
+        await reply(update, "🗑 Gmail Auto OTP removed.", kind="temp")
+        await show_gmail_otp_menu(update, context, edit=True)
     elif data == "email:menu":
         ud["await"] = None
         await show_emails_menu(update, context, edit=True)
@@ -2201,6 +2339,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_key_text(update, context, text)
     elif waiting in ("model_main", "model_backup"):
         await handle_model_text(update, context, text, waiting.split("_")[1])
+    elif waiting == "gmailotp_set":
+        await handle_gmail_otp_text(update, context, text)
     elif waiting == "email_add":
         await _handle_emails_input(update, context, text, mode="add")
     elif waiting == "email_rem":

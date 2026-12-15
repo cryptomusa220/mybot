@@ -30,6 +30,9 @@ DEFAULTS = {
     "id_photos": [],        # saved ID photos (primary + backup photos)
     "active_id_photo": "",  # id of preferred/active ID photo
     "verify_method": "id_photo",  # "id_photo" or "card"
+    "gmail_address": "",          # main Gmail inbox for auto OTP reading
+    "gmail_app_password": "",     # 16-char Gmail App Password (IMAP)
+    "gmail_auto_otp": True,       # auto-read 6-digit verification codes from Gmail
     "id_photo_cooldowns": {},  # photo_id -> unix timestamp when 5-day cooldown ends
     "last_card": {},        # credit card details for age confirmation from the previous sign up
     "cards": [],            # saved credit cards (primary + backup cards)
@@ -39,6 +42,7 @@ DEFAULTS = {
     "auto_saved_details": False,  # auto-fill saved name/dob/id_photo/referral and start right after email
     "site_guides": {},      # domain -> step-by-step notes for the AI, added from Telegram
     "auto_switch": False,   # move to the next proxy when the active one has no connection
+    "require_proxy": False,  # block direct Wi-Fi/mobile IP if no proxy is active
     "dead_proxies": [],     # proxies that failed a connection test, waiting for the user to delete
     "proxy_cooldowns": {},  # proxy string -> unix timestamp when cooldown ends
     "proxy_fail_counts": {},  # proxy string -> consecutive failed check rounds
